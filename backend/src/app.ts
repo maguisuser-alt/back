@@ -49,9 +49,25 @@ app.use(cors({
 // Límite alto: trazabilidad sube fotos grandes (antes 60mb; turnos usaba 10mb).
 app.use(express.json({ limit: '60mb' }))
 
+/**
+ * Nivel de la API. Los frontends solo usan un servidor cuyo nivel sea igual o
+ * mayor al que necesitan: así un servidor con código viejo (p. ej. uno que se
+ * reactivó sin actualizar) no recibe peticiones que no sabe atender ("Ruta no
+ * encontrada", marcas que se pierden). Súbelo cuando un frontend dependa de
+ * rutas o reglas nuevas, junto con MIN_API_LEVEL en backend-failover.ts.
+ */
+export const API_LEVEL = 2
+
 // ── Salud unificada (liveness + readiness por dominio) ──
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'ommex-backend', timestamp: new Date().toISOString() })
+  res.setHeader('Cache-Control', 'no-store')
+  res.json({
+    status: 'ok',
+    service: 'ommex-backend',
+    apiLevel: API_LEVEL,
+    commit: (process.env.RENDER_GIT_COMMIT ?? '').slice(0, 7) || undefined,
+    timestamp: new Date().toISOString(),
+  })
 })
 
 app.get('/health/db', async (_req, res) => {
