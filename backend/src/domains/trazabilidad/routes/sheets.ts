@@ -395,7 +395,11 @@ sheetsRouter.get('/:id/lookup', async (req, res) => {
  */
 sheetsRouter.get('/:id/search', async (req, res) => {
   const { id } = req.params
-  const { companyId, q, codeColumn, descColumn, limit, source } = req.query as Record<string, string>
+  const { companyId, q, codeColumn, descColumn, limit, source, column } = req.query as Record<string, string>
+  // `column`: buscar SOLO en esa columna (filtro por columna del lector).
+  const onlyCol = column !== undefined && column !== '' && Number.isFinite(Number(column)) && Number(column) >= 0
+    ? Math.trunc(Number(column))
+    : -1
   if (!companyId) { res.status(400).json({ message: 'companyId es requerido.' }); return }
   const needle = (q ?? '').trim().toLowerCase()
   if (!needle) { res.status(400).json({ message: 'q es requerido.' }); return }
@@ -433,7 +437,12 @@ sheetsRouter.get('/:id/search', async (req, res) => {
       const codeVal = String(row[codeCol] ?? '').trim().toLowerCase()
       const descVal = descCol >= 0 ? String(row[descCol] ?? '').trim().toLowerCase() : ''
       let score = Infinity
-      if (codeVal === needle) score = 0
+      if (onlyCol >= 0) {
+        const v = String(row[onlyCol] ?? '').trim().toLowerCase()
+        if (v === needle) score = 0
+        else if (v.startsWith(needle)) score = 1
+        else if (v.includes(needle)) score = 2
+      } else if (codeVal === needle) score = 0
       else if (codeVal.startsWith(needle)) score = 1
       else if (codeVal.includes(needle)) score = 2
       else if (descVal.includes(needle)) score = 3
