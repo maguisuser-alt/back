@@ -27,6 +27,12 @@ const COLLECTION = 'received_products'
 const HISTORY = 'received_history'
 const SCOPES = 'received_scopes'
 const NOT_FOUND = 'scan_not_found'
+/**
+ * Cambios ya aplicados por id de operación (`opId` del cliente). Si una marca
+ * expira en el teléfono pero el servidor sí la procesó, la cola la reenvía: con
+ * el mismo `opId` no se vuelve a sumar. Se borran solos a los 7 días.
+ */
+const OPS = 'received_ops'
 /** Sesiones de conteo por tabla: con el conteo CERRADO no se puede marcar en esa tabla. */
 const COUNT_SESSIONS = 'count_sessions'
 
@@ -78,6 +84,8 @@ async function ensureIndex() {
     await db.collection(HISTORY).createIndex({ id: 1 }, { unique: true, name: 'history_id_unique' })
     await db.collection(SCOPES).createIndex({ companyId: 1, id: 1 }, { unique: true, name: 'scope_unique' })
     await db.collection(NOT_FOUND).createIndex({ companyId: 1, codeLower: 1 }, { unique: true, name: 'notfound_unique' })
+    await db.collection(OPS).createIndex({ companyId: 1, opId: 1 }, { unique: true, name: 'op_unique' })
+    await db.collection(OPS).createIndex({ createdAt: 1 }, { expireAfterSeconds: 7 * 24 * 3600, name: 'op_ttl' })
     indexEnsured = true
   } catch (err) {
     /* si falla, se reintenta en el próximo request */
@@ -107,6 +115,16 @@ interface ReceivedDoc {
 /** Fila normalizada ('' = código). */
 function rowKeyOf(v: unknown): string {
   return typeof v === 'string' ? v.trim().slice(0, 120) : ''
+}
+
+/** Id de operación del cliente (para no aplicar dos veces un reenvío). */
+function opIdOf(v: unknown): string {
+  return typeof v === 'string' && /^[A-Za-z0-9_:.-]{8,80}$/.test(v.trim()) ? v.trim() : ''
+}
+
+/** Error de clave duplicada de MongoDB (índice único). */
+function isDuplicateKey(err: unknown): boolean {
+  return (err as { code?: number } | null)?.code === 11000
 }
 
 interface HistoryDoc {
@@ -238,7 +256,8 @@ receivedRouter.get('/', async (req, res) => {
 
 /**
  * POST /api/received
- * Body: { companyId?, scope?, productCode, trackingCode?, sheetId?, delta?, quantity? }
+ * Body: { companyId?, scope?, productCode, trackingCode?, sheetId?, delta?, quantity?, opId? }
+ *  - opId: id único del cambio en el cliente; un reenvío con el mismo opId no se aplica dos veces.
  *  - delta (p. ej. +1 / -1): suma/resta de forma atómica. Si llega a 0, se desmarca.
  *  - quantity: fija la cantidad exacta (0 = desmarcar).
  *  - sin delta ni quantity: marca con 1 si no estaba (compatibilidad).
@@ -274,7 +293,43 @@ receivedRouter.post('/', async (req, res) => {
       res.status(409).json({ message: CLOSED_MSG, code: 'COUNT_CLOSED' }); return
     }
     const user = req.session?.user ?? 'desconocido'
-    const { before, after, doc } = await applyChange({ companyId, scope, productCode, rowKey, delta, setQty, user, trackingCode, sheetId })
+
+    // Reenvío de un cambio ya aplicado (mismo opId): se responde con el estado
+    // actual sin volver a sumar. La reserva del opId es atómica (índice único).
+    const opId = opIdOf(req.body?.opId)
+    if (opId) {
+      try {
+        await getDb().collection(OPS).insertOne({ companyId, opId, createdAt: new Date() })
+      } catch (err) {
+        if (!isDuplicateKey(err)) throw err
+        const cur = await getDb().collection(COLLECTION).findOne(
+          { companyId, scope, productCodeLower: productCode.toLowerCase(), rowKey },
+          { projection: { _id: 0 } },
+        )
+        const quantity = cur ? qtyOf(cur) : 0
+        res.json({
+          message: 'Cambio ya aplicado.',
+          duplicate: true,
+          ...(quantity <= 0 ? { removed: true } : {}),
+          received: {
+            productCode: cur?.productCode ?? productCode, scope, rowKey,
+            receivedBy: cur?.receivedBy, receivedAt: cur?.receivedAt, trackingCode: cur?.trackingCode, sheetId: cur?.sheetId,
+            quantity,
+          },
+        })
+        return
+      }
+    }
+
+    let changed: Awaited<ReturnType<typeof applyChange>>
+    try {
+      changed = await applyChange({ companyId, scope, productCode, rowKey, delta, setQty, user, trackingCode, sheetId })
+    } catch (err) {
+      // No se aplicó: se libera el opId para que el reintento sí cuente.
+      if (opId) await getDb().collection(OPS).deleteOne({ companyId, opId }).catch(() => undefined)
+      throw err
+    }
+    const { before, after, doc } = changed
     const historyId = before === after
       ? undefined
       : await logHistory({
