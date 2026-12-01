@@ -25,6 +25,7 @@ import {
   upsertStudentAttendance,
 } from '../lib/database.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
+import { clearPin, syncStaffFromTurnos, usersWithPin } from '../lib/turnos-link.js'
 import type {
   AcademicEvent,
   AcademicGroup,
@@ -1017,14 +1018,25 @@ academicRouter.get('/dashboard-summary', async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** GET /api/academic/people?role=docente|estudiante — lista docentes/alumnos */
-academicRouter.get('/people', async (req, res) => {
-  const db = await readDatabase()
+// Los alumnos no ven la lista de personas (documentos y correos de otros).
+academicRouter.get('/people', requireRole(['admin', 'supervisor', 'docente']), async (req, res) => {
+  let db = await readDatabase()
   const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
   const companyId = resolveCompanyIdForUser(db, currentUser)
   const { role, q } = req.query
 
+  // Institución vinculada a turnos: los docentes son los empleados de turnos.
+  const company = db.companies.find((c) => c.id === companyId)
+  if (company?.externalId && role !== 'estudiante') {
+    try { await syncStaffFromTurnos(company); db = await readDatabase() } catch (err) {
+      console.warn('[academia] No se pudieron traer los empleados de turnos:', err instanceof Error ? err.message : err)
+    }
+  }
+
   const query = typeof q === 'string' ? q.trim().toLowerCase() : ''
   const people = db.users
+    // Empleados que ya no están activos en turnos no se listan.
+    .filter((u) => !(u.externalUserId && u.activa === false))
     .filter((u) => {
       if (u.companyId !== companyId) return false
       if (typeof role === 'string' && role && u.role !== role) return false
@@ -1035,21 +1047,38 @@ academicRouter.get('/people', async (req, res) => {
       }
       return true
     })
-    .map((u) => ({
-      id: u.id,
-      nombreCompleto: u.nombreCompleto,
-      tipoDocumento: u.tipoDocumento,
-      numeroDocumento: u.numeroDocumento,
-      correo: u.correo,
-      telefono: u.telefono,
-      role: u.role,
-      activa: u.activa,
-      docente: u.docente,
-      estudiante: u.estudiante,
-      createdAt: u.createdAt,
-    }))
+  const withPin = await usersWithPin(people.map((u) => u.id)).catch(() => new Set<string>())
+  res.json(people.map((u) => ({
+    id: u.id,
+    nombreCompleto: u.nombreCompleto,
+    tipoDocumento: u.tipoDocumento,
+    numeroDocumento: u.numeroDocumento,
+    correo: u.correo,
+    telefono: u.telefono,
+    role: u.role,
+    activa: u.activa,
+    docente: u.docente,
+    estudiante: u.estudiante,
+    createdAt: u.createdAt,
+    /** Viene de turnos (se edita allá). */
+    fromTurnos: Boolean(u.externalUserId),
+    /** Ya creó su PIN de ingreso. */
+    hasPin: withPin.has(u.id),
+  })))
+})
 
-  res.json(people)
+/**
+ * POST /api/academic/people/:userId/reset-pin — el admin borra el PIN de una
+ * persona: en su próximo ingreso crea uno nuevo.
+ */
+academicRouter.post('/people/:userId/reset-pin', adminOnly, async (req, res) => {
+  const db = await readDatabase()
+  const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
+  const companyId = resolveCompanyIdForUser(db, currentUser)
+  const user = db.users.find((u) => u.id === req.params.userId && u.companyId === companyId)
+  if (!user) return res.status(404).json({ message: 'Persona no encontrada.' })
+  await clearPin(user.id)
+  res.json({ message: `PIN de ${user.nombreCompleto} reiniciado. Creará uno nuevo al ingresar.` })
 })
 
 /**
@@ -1071,6 +1100,11 @@ academicRouter.post('/people', adminOnly, async (req, res) => {
   const db = await readDatabase()
   const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
   const companyId = resolveCompanyIdForUser(db, currentUser)
+
+  // Vinculada a turnos: los empleados (docentes) se toman de turnos.
+  if (role === 'docente' && db.companies.find((c) => c.id === companyId)?.externalId) {
+    return res.status(409).json({ message: 'Los docentes son los empleados de turnos: créalos en turnos y aparecerán aquí.' })
+  }
 
   const dup = db.users.find((u) => u.companyId === companyId && (u.correo === correo || u.numeroDocumento === numeroDocumento))
   if (dup) return res.status(409).json({ message: 'Ya existe una persona con ese correo o documento en esta institución.' })
@@ -1121,6 +1155,10 @@ academicRouter.patch('/people/:userId', adminOnly, async (req, res) => {
   }
 
   const body = req.body ?? {}
+  // Empleado de turnos: sus datos se editan en turnos (aquí solo lo académico).
+  if (user.externalUserId && ['nombreCompleto', 'tipoDocumento', 'numeroDocumento', 'correo', 'telefono', 'activa'].some((k) => body[k] !== undefined)) {
+    return res.status(409).json({ message: 'Este docente viene de turnos: edita su nombre, documento o estado en turnos.' })
+  }
   if (body.nombreCompleto !== undefined) user.nombreCompleto = String(body.nombreCompleto)
   if (body.tipoDocumento !== undefined) user.tipoDocumento = String(body.tipoDocumento)
   if (body.numeroDocumento !== undefined) user.numeroDocumento = String(body.numeroDocumento)
@@ -1146,6 +1184,7 @@ academicRouter.delete('/people/:userId', adminOnly, async (req, res) => {
   const user = db.users.find((u) => u.id === req.params.userId && u.companyId === companyId)
   if (!user) return res.status(404).json({ message: 'Persona no encontrada.' })
   if (user.id === req.authUser!.userId) return res.status(403).json({ message: 'No puedes eliminar tu propia cuenta.' })
+  if (user.externalUserId) return res.status(409).json({ message: 'Este docente viene de turnos: desactívalo o elimínalo en turnos.' })
 
   // Si es docente con grupos activos, bloquear
   if (user.role === 'docente' && db.academicGroups.some((g) => g.companyId === companyId && g.docenteUserId === user.id)) {

@@ -109,6 +109,8 @@ export type UserBiometricProfile = {
 export type User = {
   id: string
   companyId: string
+  /** Id del usuario en turnos: los empleados de Horarios salen de turnos. */
+  externalUserId?: string
   nombreCompleto: string
   tipoDocumento: string
   numeroDocumento: string

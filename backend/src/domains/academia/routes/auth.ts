@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { signToken } from '../lib/auth.js'
+import { verifyToken as verifyTurnosToken } from '../../turnos/lib/auth.js'
 import { getDefaultModulesByType, getDefaultSettings, resolveAllowedModules, resolvePermissionLevels } from '../lib/access.js'
 import {
   createCompany,
@@ -7,10 +8,12 @@ import {
   findUserInvitationByToken,
   readDatabase,
   updateAcademicGroup,
-  updateCompany,
-  updateUser,
   updateUserInvitation,
 } from '../lib/database.js'
+import { createAttemptLimiter, isReservedDocument, isValidPin, isWeakPin } from '../lib/staff-link.js'
+import {
+  checkPin, ensureCompanyForTurnos, hasPin, readTurnosCompany, readTurnosUser, setPin, staffUserForDocument, upsertStaffUser,
+} from '../lib/turnos-link.js'
 
 export const authRouter = Router()
 
@@ -26,82 +29,55 @@ export const authRouter = Router()
  */
 authRouter.post('/embed', async (request, response) => {
   try {
-    const { companyId, companyName, user, role } = request.body ?? {}
-    if (!companyId) {
-      response.status(400).json({ message: 'companyId es requerido para el acceso embebido.' })
+    // Antes se aceptaba cualquier companyId sin verificar y se entraba como
+    // administrador: cualquiera podía abrir los datos de otra empresa. Ahora se
+    // exige la sesión de turnos (JWT firmado) y se usa el usuario REAL.
+    const { turnosToken } = request.body ?? {}
+    if (typeof turnosToken !== 'string' || !turnosToken) {
+      response.status(401).json({ code: 'TURNOS_SESSION_REQUIRED', message: 'Abre Horarios desde tu sesión de turnos (actualiza la página de turnos).' })
+      return
+    }
+    let auth: { userId: string; companyId: string; role: string }
+    try {
+      auth = verifyTurnosToken(turnosToken) as typeof auth
+    } catch {
+      response.status(401).json({ code: 'TURNOS_SESSION_INVALID', message: 'Tu sesión de turnos venció. Vuelve a iniciar sesión en turnos.' })
+      return
+    }
+    const turnosUser = await readTurnosUser(auth.userId)
+    if (!turnosUser || turnosUser.activa === false) {
+      response.status(401).json({ code: 'USER_INACTIVE', message: 'Tu usuario de turnos no está activo.' })
+      return
+    }
+    const turnosCompanyId = turnosUser.companyId || auth.companyId
+    const turnosCompany = await readTurnosCompany(turnosCompanyId)
+    if (turnosCompany && turnosCompany.activa === false) {
+      response.status(403).json({ message: 'Tu empresa está inactiva.' })
       return
     }
 
-    const externalId = String(companyId)
+    const company = await ensureCompanyForTurnos(turnosCompanyId, turnosCompany?.nombre)
+    const user = await upsertStaffUser(company, turnosUser)
+    if (!user.activa) {
+      response.status(401).json({ code: 'USER_INACTIVE', message: 'Tu usuario no está activo en Horarios.' })
+      return
+    }
     const db = await readDatabase()
-
-    // 1. Institución (keyed por externalId del producto de turnos).
-    //    El índice único sobre externalId garantiza una sola institución por
-    //    compañía externa; si dos requests concurrentes intentan crearla, la
-    //    segunda recibe un error de duplicado y re-lee la existente.
-    let company = db.companies.find((c) => c.externalId === externalId)
-    const nombre = (companyName && String(companyName).trim()) || company?.nombre || 'Institución'
-    if (!company) {
-      try {
-        company = await createCompany({
-          externalId,
-          nombre,
-          nit: `EXT-${externalId}`,
-          correo: `academia+${externalId}@klock.local`,
-          tipo: 'academia',
-          enabledModules: getDefaultModulesByType(),
-          settings: getDefaultSettings(),
-          activa: true,
-          createdAt: new Date().toISOString(),
-        })
-      } catch (e) {
-        // Carrera: otra request creó la institución con el mismo externalId.
-        const retry = await readDatabase()
-        company = retry.companies.find((c) => c.externalId === externalId)
-        if (!company) throw e
-      }
-    } else if (companyName && company.nombre !== nombre) {
-      company.nombre = nombre
-      await updateCompany(company)
-    }
-
-    // 2. Usuario administrador puente (uno por institución)
-    const bridgeDocumento = `embed-admin-${company.id}`
-    let adminUser = db.users.find((u) => u.companyId === company!.id && u.numeroDocumento === bridgeDocumento)
-    if (!adminUser) {
-      adminUser = await createUser({
-        companyId: company.id,
-        nombreCompleto: user ? String(user) : 'Administrador',
-        tipoDocumento: 'NIT',
-        numeroDocumento: bridgeDocumento,
-        correo: `admin+${company.id}@klock.local`,
-        cargo: 'Administrador',
-        role: 'admin',
-        activa: true,
-        createdAt: new Date().toISOString(),
-      })
-    } else if (user && adminUser.nombreCompleto !== String(user)) {
-      adminUser.nombreCompleto = String(user)
-      await updateUser(adminUser)
-    }
-
-    const freshDb = await readDatabase()
-    const token = signToken({ userId: adminUser.id, companyId: company.id, role: 'admin' })
+    const token = signToken({ userId: user.id, companyId: company.id, role: user.role })
     response.json({
       token,
       user: {
-        id: adminUser.id,
+        id: user.id,
         companyId: company.id,
-        nombreCompleto: adminUser.nombreCompleto,
-        correo: adminUser.correo,
-        cargo: adminUser.cargo,
-        role: 'admin',
-        allowedModules: resolveAllowedModules(freshDb, adminUser),
-        permissionLevels: resolvePermissionLevels(freshDb, adminUser),
+        nombreCompleto: user.nombreCompleto,
+        correo: user.correo,
+        cargo: user.cargo,
+        role: user.role,
+        allowedModules: resolveAllowedModules(db, user),
+        permissionLevels: resolvePermissionLevels(db, user),
       },
-      company: { id: company.id, nombre: company.nombre, externalId },
-      // Ignora el rol de turnos para el acceso embebido inicial; siempre admin.
-      embedRole: role ? String(role) : 'admin',
+      company: { id: company.id, nombre: company.nombre, externalId: turnosCompanyId },
+      embedRole: user.role,
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Error desconocido'
@@ -188,27 +164,77 @@ authRouter.post('/register-institution', async (request, response) => {
   }
 })
 
-/** POST /api/auth/login — ingreso por número de documento. */
+/** Intentos fallidos de PIN: 5 por documento y 20 por IP cada 15 minutos. */
+const byDocument = createAttemptLimiter({ max: 5, windowMs: 15 * 60_000 })
+const byIp = createAttemptLimiter({ max: 20, windowMs: 15 * 60_000 })
+
+/**
+ * POST /api/auth/login — ingreso por número de documento + PIN.
+ * Body: { numeroDocumento, pin?, newPin? }
+ *  - Sin PIN creado: responde { step: 'create-pin' }; se reenvía con `newPin`.
+ *  - Con PIN: responde { step: 'pin' } si falta; con `pin` correcto, la sesión.
+ * Los empleados de turnos entran con su documento de turnos (la empresa debe
+ * haber abierto Horarios desde turnos al menos una vez).
+ */
 authRouter.post('/login', async (request, response) => {
   try {
-    const { numeroDocumento } = request.body ?? {}
+    const numeroDocumento = String(request.body?.numeroDocumento ?? '').trim()
+    const { pin, newPin } = request.body ?? {}
     if (!numeroDocumento) {
       response.status(400).json({ message: 'El número de documento es requerido.' })
       return
     }
-
-    const db = await readDatabase()
-    const user = db.users.find((candidate) => candidate.numeroDocumento === numeroDocumento)
-    if (!user || !user.activa) {
-      response.status(401).json({ message: 'Documento no autorizado.' })
+    const now = Date.now()
+    const ip = String(request.headers['x-forwarded-for'] ?? request.socket.remoteAddress ?? '').split(',')[0].trim()
+    const wait = Math.max(byDocument.blockedFor(numeroDocumento, now), byIp.blockedFor(ip, now))
+    if (wait > 0) {
+      response.status(429).json({ code: 'TOO_MANY_ATTEMPTS', message: `Demasiados intentos. Espera ${Math.ceil(wait / 60_000)} min e intenta de nuevo.` })
       return
     }
+    const denied = () => {
+      byDocument.fail(numeroDocumento, now); byIp.fail(ip, now)
+      response.status(401).json({ message: 'Documento o PIN incorrecto.' })
+    }
+    if (isReservedDocument(numeroDocumento)) { denied(); return }
 
-    const company = db.companies.find((c) => c.id === user.companyId)
+    let db = await readDatabase()
+    let user = db.users.find((candidate) => candidate.numeroDocumento === numeroDocumento && candidate.activa !== false)
+    // Empleado de turnos que aún no tenía usuario en Horarios.
+    if (!user) {
+      user = (await staffUserForDocument(numeroDocumento)) ?? undefined
+      if (user) db = await readDatabase()
+    }
+    if (!user || !user.activa) { denied(); return }
+
+    const company = db.companies.find((c) => c.id === user!.companyId)
     if (company && company.activa === false) {
       response.status(403).json({ message: 'La institución asociada a tu cuenta está inactiva.' })
       return
     }
+    // Empleado vinculado: su usuario de turnos debe seguir activo.
+    if (user.externalUserId) {
+      const tu = await readTurnosUser(user.externalUserId)
+      if (!tu || tu.activa === false) { denied(); return }
+    }
+
+    // ── PIN ──
+    if (await hasPin(user.id)) {
+      if (pin === undefined || pin === null || pin === '') {
+        response.json({ step: 'pin' })
+        return
+      }
+      if (!isValidPin(String(pin)) || !(await checkPin(user.id, String(pin)))) { denied(); return }
+    } else {
+      if (newPin === undefined || newPin === null || newPin === '') {
+        response.json({ step: 'create-pin', nombre: user.nombreCompleto.split(/\s+/)[0] ?? '' })
+        return
+      }
+      const np = String(newPin)
+      if (!isValidPin(np)) { response.status(400).json({ message: 'El PIN debe tener de 4 a 6 números.' }); return }
+      if (isWeakPin(np)) { response.status(400).json({ message: 'Ese PIN es muy fácil (p. ej. 1111 o 1234). Elige otro.' }); return }
+      await setPin(user.id, np)
+    }
+    byDocument.reset(numeroDocumento)
 
     const token = signToken({ userId: user.id, companyId: user.companyId, role: user.role })
 
