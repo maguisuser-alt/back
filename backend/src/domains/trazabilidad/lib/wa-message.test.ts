@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildClosing, buildHeader, mapLimit, productCaption, typeLabel } from './wa-message'
+import { buildHeader, groupGeneralItems, mapLimit, productCaption, typeLabel } from './wa-message'
 
 test('nombre del tipo: configurado, de fábrica o legible', () => {
   assert.equal(typeLabel('PRODUCTOS_SALIENTES'), 'Operación saliente')
@@ -37,12 +37,24 @@ test('texto de cada producto con su número', () => {
   assert.equal(productCaption({ code: 'A1' }, 0, 1), '📦 *A1*')
 })
 
-test('cierre con lo que faltó', () => {
-  assert.equal(buildClosing('OP-1', 20, 20, []), '✅ *Fin del registro OP-1*\n📷 20 de 20 foto(s) enviada(s)')
-  const t = buildClosing('OP-1', 18, 20, [{ label: 'Producto 54-1', missing: 2 }, { label: 'x', missing: 0 }])
-  assert.match(t, /18 de 20/)
-  assert.match(t, /• Producto 54-1: 2 foto\(s\)/)
-  assert.doesNotMatch(t, /• x/)
+test('fotos generales: sueltas sin comentario van juntas en álbum', () => {
+  const img = (comment = '', groupId?: string) => ({ kind: 'image' as const, comment, groupId })
+  // 17 fotos sueltas (caso real): antes 17 mensajes con pausa, ahora 2 álbumes.
+  const many = groupGeneralItems(Array.from({ length: 17 }, () => img()))
+  assert.deepEqual(many.map((s) => s.kind === 'photos' ? s.indices.length : 0), [10, 7])
+  // Comentario: va sola con su texto; una nota corta el álbum y respeta el orden.
+  assert.deepEqual(groupGeneralItems([img(), img(), img('golpe'), { kind: 'note' }, img(), { kind: 'skip' }, img()]), [
+    { kind: 'photos', indices: [0, 1] },
+    { kind: 'photos', indices: [2], caption: 'golpe' },
+    { kind: 'note', index: 3 },
+    { kind: 'photos', indices: [4, 6] },
+  ])
+  // Mismo groupId: un álbum con el comentario de la primera.
+  assert.deepEqual(groupGeneralItems([img('lado A', 'g1'), img('', 'g1'), img('', 'g2')]), [
+    { kind: 'photos', indices: [0, 1], caption: 'lado A' },
+    { kind: 'photos', indices: [2] },
+  ])
+  assert.deepEqual(groupGeneralItems([]), [])
 })
 
 test('mapLimit: concurrencia acotada y orden conservado', async () => {

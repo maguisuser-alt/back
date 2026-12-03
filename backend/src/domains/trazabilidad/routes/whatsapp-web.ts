@@ -16,13 +16,13 @@ import { Router } from 'express'
 import { getDb } from '../lib/mongodb.js'
 import {
   startWhatsAppWeb, getStatus, getQrDataUrl, requestPairingCode, sendText, sendImage, sendAlbum, sendImageFromGitHub,
-  listGroups, resolveGroupInvite, clearSession, toJid, sendAudio, sendDocument,
+  listGroups, resolveGroupInvite, clearSession, toJid, sendAudio, sendDocument, prefetchImages,
 } from '../lib/whatsapp-web.js'
 import { isGitHubConfigured } from '../lib/github-storage.js'
 import { createChatQueue } from '../lib/chat-queue.js'
 import { shouldForwardToTurnos } from '../lib/turnos-link.js'
 import { routeLine, totalsLine, type SummaryOp } from '../lib/operation-summary.js'
-import { buildClosing, buildHeader, productCaption, typeLabel, type Shortfall } from '../lib/wa-message.js'
+import { buildHeader, groupGeneralItems, productCaption, typeLabel, type Shortfall } from '../lib/wa-message.js'
 
 export const whatsappWebRouter = Router()
 
@@ -455,9 +455,10 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
     const { data: result, deduped } = await sendOnce(sendKey, async () => {
 
     const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
-    // Pausa entre mensajes (anti-spam). Antes 1,5 s: con 4 productos y fotos
-    // sueltas sumaba mucha espera; las fotos ya bajan en paralelo.
-    const PAUSE = 800
+    // Pausa entre mensajes (anti-spam). Antes 800 ms; las fotos ya están
+    // descargadas de antemano y las sueltas van juntas en álbum, así que hay
+    // muchos menos mensajes y basta una pausa corta.
+    const PAUSE = 450
     /** Reintenta un envío importante (encabezado, datos) si la conexión parpadea. */
     const withRetry = async <T,>(run: () => Promise<T>, tries = 3): Promise<T> => {
       let last: unknown
@@ -496,6 +497,14 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
     const shortfalls: Shortfall[] = []
     const prodList = (op.lineaBlanca as Array<{ productCode: string; labelData?: { descripcion?: string }; photos: Photo[] }>) ?? []
 
+    // Descarga adelantada: mientras sale el encabezado, todas las fotos del
+    // registro bajan en paralelo; cada álbum ya encuentra sus bytes listos.
+    // (En modo unificado las envía turnos, que descarga por su cuenta.)
+    if (!onlyHeader && !(await isUnified(companyId))) {
+      const all = [...((op.photos as Photo[]) ?? []), ...prodList.flatMap((p) => p.photos ?? [])]
+      prefetchImages(all.filter(isSendable).map((p) => p.driveUrl as string))
+    }
+
     // 1. Encabezado con los datos del registro e índice de productos. Se
     //    reintenta: antes, si fallaba una vez, el registro llegaba sin datos.
     let customTypes: Array<{ id?: string; label?: string }> = []
@@ -531,96 +540,68 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
       return { message: 'Encabezado enviado.', to, sent }
     }
 
-    // 2. Fotos generales y NOTAS de texto, en el orden del registro.
-    //    Las fotos tomadas juntas (mismo groupId) se envían como UN solo álbum.
-    const generalItems = (op.photos as Array<Photo & { groupId?: string }>) ?? []
-    let i = 0
-    while (i < generalItems.length) {
-      const item = generalItems[i]
+    // 2. Fotos generales y NOTAS de texto, en el orden del registro. Se agrupan
+    //    para mandar menos mensajes (ver groupGeneralItems): las sueltas sin
+    //    comentario van juntas en un álbum en vez de una por una.
+    type GenItem = Photo & { groupId?: string }
+    const generalItems = (op.photos as GenItem[]) ?? []
+    const segments = groupGeneralItems(generalItems.map((it) => ({
+      kind: isNote(it) ? 'note' as const
+        : it.mediaType === 'audio' && hasUrl(it) ? 'audio' as const
+          : it.mediaType === 'document' && hasUrl(it) ? 'document' as const
+            : isSendable(it) ? 'image' as const : 'skip' as const,
+      groupId: it.groupId,
+      comment: it.comment,
+    })))
 
-      if (isNote(item)) {
-        // Mensaje escrito del registro (nota de solo texto).
+    // Lo que no salió se reintenta UNA vez al final (la conexión suele volver
+    // en segundos). Solo envíos que fallaron completos, para no duplicar fotos.
+    const retryLater: Array<{ label: string; urls: string[]; caption?: string }> = []
+    const missingBy = new Map<string, number>()
+    const addMissing = (label: string, n: number) => { if (n > 0) missingBy.set(label, (missingBy.get(label) ?? 0) + n) }
+
+    /** Envía fotos (1 = imagen, 2+ = álbum). Devuelve cuántas salieron. */
+    const sendPhotos = async (urls: string[], caption: string | undefined): Promise<number> => {
+      if (urls.length === 1) {
+        await withRetry(() => uSendImage(to, urls[0], caption, companyId, userId), 2)
+        return 1
+      }
+      const r = await uSendAlbum(to, urls, caption, companyId, userId)
+      return r.count
+    }
+
+    for (const seg of segments) {
+      if (seg.kind === 'note') {
+        const item = generalItems[seg.index]
         const hora = item.timestamp ? fmt(item.timestamp) : ''
         const txt = hora ? `📝 ${item.comment}\n🕒 ${hora}` : `📝 ${item.comment}`
-        try {
-          await uSendText(to, txt, companyId, userId)
-          sent++
-          await delay(PAUSE)
-        } catch (err) {
-          noteFailure(`No se pudo enviar una nota del registro`, err)
-        }
-        i++
-        continue
-      }
-
-      // Audio: enviar como nota de voz, no como imagen.
-      if (item.mediaType === 'audio' && hasUrl(item)) {
-        try { await uSendAudio(to, item.driveUrl as string, companyId, item.mimeType, userId) ; sent++ } catch (err) { noteFailure('No se pudo enviar un audio del registro', err) }
-        await delay(PAUSE)
-        i++
-        continue
-      }
-
-      // Documento: enviar como archivo, no como imagen.
-      if (item.mediaType === 'document' && hasUrl(item)) {
+        try { await uSendText(to, txt, companyId, userId); sent++ } catch (err) { noteFailure('No se pudo enviar una nota del registro', err) }
+      } else if (seg.kind === 'audio') {
+        const item = generalItems[seg.index]
+        try { await uSendAudio(to, item.driveUrl as string, companyId, item.mimeType, userId); sent++ } catch (err) { noteFailure('No se pudo enviar un audio del registro', err) }
+      } else if (seg.kind === 'document') {
+        const item = generalItems[seg.index]
         try {
           await uSendDocument(to, item.driveUrl as string, { fileName: item.fileName, caption: item.comment, mimetype: item.mimeType }, companyId, userId)
           sent++
         } catch (err) { noteFailure('No se pudo enviar un documento del registro', err) }
-        await delay(PAUSE)
-        i++
-        continue
-      }
-
-      if (!isSendable(item)) { i++; continue }
-
-      // Agrupar consecutivos con el mismo groupId (si lo tienen) en un álbum.
-      const gid = item.groupId
-      const group: Array<Photo & { groupId?: string }> = [item]
-      if (gid) {
-        let j = i + 1
-        while (j < generalItems.length && generalItems[j].groupId === gid && isSendable(generalItems[j])) {
-          group.push(generalItems[j]); j++
-        }
-      }
-
-      if (group.length > 1) {
-        // Caption: el comentario de la primera foto del grupo (si hay).
-        const caption = (group[0].comment ?? '').trim() || undefined
-        const urls = group.map((p) => p.driveUrl as string)
+      } else if (seg.kind === 'photos') {
+        const urls = seg.indices.map((ix) => generalItems[ix].driveUrl as string)
         photosTotal += urls.length
         let got = 0
-        try {
-          const r = await uSendAlbum(to, urls, caption, companyId, userId)
-          got = r.count
-          sent += r.count
-        } catch (err) {
-          noteFailure('No se pudo enviar un grupo de fotos del registro', err)
+        try { got = await sendPhotos(urls, seg.caption) } catch (err) {
+          noteFailure('No se pudieron enviar fotos generales del registro', err)
         }
+        sent += got
         photosSent += got
-        if (got < urls.length) shortfalls.push({ label: 'Fotos generales', missing: urls.length - got })
-        i += group.length
-      } else {
-        // Solo el comentario real del usuario; NO el stepName ("Registro
-        // fotográfico") que no debe enviarse como texto.
-        const cap = (item.comment ?? '').trim() || undefined
-        photosTotal++
-        try {
-          await withRetry(() => uSendImage(to, item.driveUrl as string, cap, companyId, userId), 2)
-          sent++
-          photosSent++
-        } catch (err) {
-          noteFailure('No se pudo enviar una foto del registro', err)
-          shortfalls.push({ label: 'Fotos generales', missing: 1 })
-        }
-        i++
+        if (got === 0) retryLater.push({ label: 'Fotos generales', urls, caption: seg.caption })
+        else addMissing('Fotos generales', urls.length - got)
       }
       await delay(PAUSE)
     }
 
     // 3. Por cada producto: sus fotos como un ÁLBUM con "📦 1/4 · CÓDIGO" y la
-    //    descripción. Los productos sin fotos también se envían (solo texto):
-    //    antes se saltaban y faltaban datos del registro.
+    //    descripción. Los productos sin fotos también se envían (solo texto).
     const products = prodList
     for (let pi = 0; pi < products.length; pi++) {
       const prod = products[pi]
@@ -656,29 +637,42 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
       try {
         const r = await uSendAlbum(to, urls, caption, companyId, userId)
         got = r.count
-        sent += r.count
       } catch (err) {
         noteFailure(`No se pudo enviar el producto ${prod.productCode}`, err)
-        // Sin fotos enviadas: al menos sus datos.
-        try { await uSendText(to, caption, companyId, userId); sent++ } catch { /* ya contado */ }
       }
+      sent += got
       photosSent += got
-      if (got < urls.length) shortfalls.push({ label: `Producto ${prod.productCode}`, missing: urls.length - got })
+      if (got === 0) retryLater.push({ label: `Producto ${prod.productCode}`, urls, caption })
+      else addMissing(`Producto ${prod.productCode}`, urls.length - got)
       await delay(PAUSE)
     }
+
+    // 4. Segunda oportunidad para lo que falló completo.
+    if (retryLater.length) {
+      await delay(2500)
+      for (const r of retryLater) {
+        let got = 0
+        try { got = await sendPhotos(r.urls, r.caption) } catch (err) {
+          console.warn(`[whatsapp-web] Reintento final falló (${r.label}):`, err instanceof Error ? err.message : err)
+        }
+        sent += got
+        photosSent += got
+        // Sin ninguna foto: al menos los datos del producto no se pierden.
+        if (got === 0 && r.caption) {
+          try { await uSendText(to, r.caption, companyId, userId); sent++ } catch { /* ya informado */ }
+        }
+        addMissing(r.label, r.urls.length - got)
+        await delay(PAUSE)
+      }
+    }
+    for (const [label, missing] of missingBy) shortfalls.push({ label, missing })
 
     if (sent === 0 && failedParts > 0) {
       throw new Error('No se pudo completar el envío del registro por WhatsApp.')
     }
 
-    // 4. Cierre: confirma que terminó y avisa si faltaron fotos.
-    try {
-      await withRetry(() => uSendText(to, buildClosing(String(op.trackingCode), photosSent, photosTotal, shortfalls), companyId, userId), 2)
-      sent++
-    } catch (err) {
-      noteFailure('No se pudo enviar el cierre del registro', err)
-    }
-
+    // Sin mensaje de "Fin del registro" en el chat: el resultado (y lo que
+    // faltó) se muestra en la notificación de la app.
     const missing = shortfalls.reduce((s, x) => s + x.missing, 0)
     const partial = failedParts > 0 || missing > 0
     return partial

@@ -108,6 +108,49 @@ export async function sendText(to: string, text: string, companyId?: string, use
  * real y damos un error claro/logueable cuando no lo es.
  */
 async function fetchImageBuffer(url: string, retries = 2): Promise<Buffer | null> {
+  // Ya pedida por prefetchImages (envío de un registro): reutiliza esa descarga.
+  const pre = prefetched.get(url)
+  if (pre && Date.now() - pre.at < PREFETCH_TTL_MS) {
+    const buf = await pre.promise
+    if (buf) return buf
+  }
+  return downloadImage(url, retries)
+}
+
+/**
+ * Descargas adelantadas de un registro: mientras sale el encabezado, las fotos
+ * de todos los productos ya bajan en paralelo; al enviar cada álbum los bytes
+ * están listos. Caché corta (5 min) y acotada para no retener memoria.
+ */
+const PREFETCH_TTL_MS = 5 * 60 * 1000
+const PREFETCH_MAX = 200
+const prefetched = new Map<string, { at: number; promise: Promise<Buffer | null> }>()
+
+export function prefetchImages(urls: string[], concurrency = 6): void {
+  const now = Date.now()
+  for (const [k, v] of prefetched) if (now - v.at > PREFETCH_TTL_MS) prefetched.delete(k)
+  const todo = [...new Set(urls)].filter((u) => !prefetched.has(u)).slice(0, Math.max(0, PREFETCH_MAX - prefetched.size))
+  if (!todo.length) return
+  // Cola con N descargas a la vez; cada URL obtiene su promesa de inmediato.
+  let next = 0
+  const resolvers = new Map<string, (b: Buffer | null) => void>()
+  for (const u of todo) {
+    prefetched.set(u, { at: now, promise: new Promise<Buffer | null>((r) => resolvers.set(u, r)) })
+  }
+  const worker = async () => {
+    while (next < todo.length) {
+      const u = todo[next++]
+      let buf: Buffer | null = null
+      try { buf = await downloadImage(u, 1) } catch { buf = null }
+      resolvers.get(u)?.(buf)
+      // Una descarga fallida no se recuerda: el envío lo reintenta normal.
+      if (!buf) prefetched.delete(u)
+    }
+  }
+  for (let i = 0; i < Math.min(concurrency, todo.length); i++) void worker()
+}
+
+async function downloadImage(url: string, retries = 2): Promise<Buffer | null> {
   const direct = toDirectImageUrl(url)
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {

@@ -5,7 +5,7 @@
  *  1. Encabezado con TODOS los datos del registro (y el índice de productos).
  *  2. Fotos generales / notas.
  *  3. Por producto: álbum con el texto "📦 1/4 · CÓDIGO" + descripción.
- *  4. Cierre: "✅ Fin del registro" con el conteo, y aviso si faltó algo.
+ * Sin mensaje de cierre en el chat: lo que faltó se avisa en la app.
  */
 
 const DEFAULT_TYPE_LABELS: Record<string, string> = {
@@ -72,18 +72,60 @@ export function productCaption(p: { code: string; desc?: string; notes?: string[
   return [head, desc, notes.length ? `📝 ${notes.join(' · ')}` : ''].filter(Boolean).join('\n')
 }
 
+/** Lo que faltó enviar (se informa en la app, no en el chat). */
 export interface Shortfall { label: string; missing: number }
 
-/** Mensaje final: confirma el fin y avisa qué faltó (para reenviar solo eso). */
-export function buildClosing(trackingCode: string, photosSent: number, photosTotal: number, shortfalls: Shortfall[]): string {
-  const lines = [`✅ *Fin del registro ${trackingCode}*`, `📷 ${photosSent} de ${photosTotal} foto(s) enviada(s)`]
-  const real = shortfalls.filter((s) => s.missing > 0)
-  if (real.length) {
-    lines.push('', '⚠️ No se pudieron enviar:')
-    real.slice(0, 20).forEach((s) => lines.push(`• ${s.label}: ${s.missing} foto(s)`))
-    lines.push('Vuelve a enviar ese producto desde la app.')
+/** Tipo de cada elemento de las fotos generales, ya clasificado por la ruta. */
+export type GeneralKind = 'note' | 'audio' | 'document' | 'image' | 'skip'
+export interface GeneralItem { kind: GeneralKind; groupId?: string; comment?: string }
+
+/** Tramo del envío de las fotos generales, en el orden del registro. */
+export type GeneralSegment =
+  | { kind: 'note' | 'audio' | 'document'; index: number }
+  | { kind: 'photos'; indices: number[]; caption?: string }
+
+/** Máximo de fotos por álbum (WhatsApp muestra bien hasta ~10 por cuadrícula). */
+export const MAX_ALBUM = 10
+
+/**
+ * Agrupa las fotos generales para mandar MENOS mensajes:
+ *  - Las tomadas juntas (mismo groupId) van en un álbum con el comentario de la primera.
+ *  - Las sueltas SIN comentario seguidas también van juntas en un álbum (antes
+ *    salía una por una con pausa: era lo más lento del envío).
+ *  - Una suelta CON comentario va sola, con su comentario como texto.
+ *  - Notas, audios y documentos cortan el álbum para respetar el orden.
+ */
+export function groupGeneralItems(items: GeneralItem[], maxAlbum = MAX_ALBUM): GeneralSegment[] {
+  const out: GeneralSegment[] = []
+  let loose: number[] = []
+  const flushLoose = () => {
+    for (let i = 0; i < loose.length; i += maxAlbum) out.push({ kind: 'photos', indices: loose.slice(i, i + maxAlbum) })
+    loose = []
   }
-  return lines.join('\n')
+  let i = 0
+  while (i < items.length) {
+    const it = items[i]
+    if (it.kind === 'skip') { i++; continue }
+    if (it.kind !== 'image') { flushLoose(); out.push({ kind: it.kind, index: i }); i++; continue }
+    const comment = (it.comment ?? '').trim()
+    if (it.groupId) {
+      const idx = [i]
+      let j = i + 1
+      while (j < items.length && items[j].kind === 'image' && items[j].groupId === it.groupId) { idx.push(j); j++ }
+      if (idx.length > 1) {
+        flushLoose()
+        for (let k = 0; k < idx.length; k += maxAlbum) {
+          out.push({ kind: 'photos', indices: idx.slice(k, k + maxAlbum), ...(k === 0 && comment ? { caption: comment } : {}) })
+        }
+        i = j
+        continue
+      }
+    }
+    if (comment) { flushLoose(); out.push({ kind: 'photos', indices: [i], caption: comment }) } else loose.push(i)
+    i++
+  }
+  flushLoose()
+  return out
 }
 
 /** Ejecuta tareas con un máximo de `limit` a la vez, conservando el orden del resultado. */
