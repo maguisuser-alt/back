@@ -293,6 +293,10 @@ rootRouter.patch('/companies/:companyId/modules', async (request, response) => {
       whatsappDocument?: boolean
       markerEditor?: boolean
       registrarActividad?: boolean
+      scannerEnabled?: boolean
+      addProduct?: boolean
+      selectImage?: boolean
+      pasteImage?: boolean
       mfeEnabled?: boolean
       mfeExposeComponents?: boolean
       mfeEventBus?: boolean
@@ -328,6 +332,13 @@ rootRouter.patch('/companies/:companyId/modules', async (request, response) => {
       whatsappDocument: Boolean(trazabilidadSettings.whatsappDocument),
       markerEditor: Boolean(trazabilidadSettings.markerEditor),
       registrarActividad: Boolean(trazabilidadSettings.registrarActividad),
+      // Encendidas por defecto (igual que en trazabilidad): solo se apagan si
+      // el root las desactiva explícitamente. Un panel viejo que no las envía
+      // no las apaga.
+      scannerEnabled: trazabilidadSettings.scannerEnabled !== false,
+      addProduct: trazabilidadSettings.addProduct !== false,
+      selectImage: trazabilidadSettings.selectImage !== false,
+      pasteImage: trazabilidadSettings.pasteImage !== false,
       mfeEnabled: Boolean(trazabilidadSettings.mfeEnabled),
       mfeExposeComponents: Boolean(trazabilidadSettings.mfeExposeComponents),
       mfeEventBus: Boolean(trazabilidadSettings.mfeEventBus),

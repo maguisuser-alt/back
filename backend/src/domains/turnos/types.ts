@@ -533,6 +533,10 @@ export type CompanySettings = {
     whatsappDocument?: boolean   // Habilitar adjuntar documentos en los registros
     markerEditor?: boolean       // Habilitar editor de imágenes con marcador
     registrarActividad?: boolean // Habilitar opción de registrar actividad en operaciones
+    scannerEnabled?: boolean     // Escáner de códigos (encendido salvo false)
+    addProduct?: boolean         // Acción "Agregar producto" (encendida salvo false)
+    selectImage?: boolean        // Acción "Seleccionar imagen" (encendida salvo false)
+    pasteImage?: boolean         // Acción "Pegar imagen" (encendida salvo false)
   }
 }
 
