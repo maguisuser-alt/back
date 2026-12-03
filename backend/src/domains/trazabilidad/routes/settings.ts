@@ -471,6 +471,7 @@ settingsRouter.get('/features', async (req, res) => {
       addProduct: eff('addProduct'),
       selectImage: eff('selectImage'),
       pasteImage: eff('pasteImage'),
+      scannerEnabled: eff('scannerEnabled'),
       watermark: eff('watermark'),
       watermarkDate: eff('watermarkDate'),
       watermarkTime: eff('watermarkTime'),

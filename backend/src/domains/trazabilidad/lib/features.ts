@@ -10,6 +10,8 @@ export const FEATURE_KEYS = [
   'whatsappAudio', 'whatsappCatalog', 'whatsappDocument', 'markerEditor', 'registrarActividad',
   // Acciones del menú "+" del registro, activables/desactivables por empresa.
   'addProduct', 'selectImage', 'pasteImage',
+  // Escáner de códigos (cámara lectora, gatillo SCAN de PDA, lectores USB/BT).
+  'scannerEnabled',
   // Lugares/ubicaciones: identificar dónde se hace la operación y ubicar productos.
   'locationsEnabled',
   // Marca de agua en fotos.
@@ -32,6 +34,8 @@ export const TURNOS_API_URL = (process.env.TURNOS_API_URL || '').replace(/\/$/, 
  *  consideran denegadas si el ROOT las apaga explícitamente (=== false). */
 export const DEFAULT_ON_KEYS: readonly FeatureKey[] = [
   'addProduct', 'selectImage', 'pasteImage', 'locationsEnabled',
+  // Encendido por defecto: las empresas que ya usan el escáner no lo pierden.
+  'scannerEnabled',
   'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation',
 ]
 

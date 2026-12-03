@@ -18,6 +18,12 @@ test('readAllowed: default-on solo se apaga si está explícitamente en false', 
   assert.equal(off.selectImage, true) // ausente → sigue default-on
 })
 
+test('readAllowed: el escáner viene permitido salvo que el root lo apague', () => {
+  assert.equal(readAllowed(null).scannerEnabled, true)
+  assert.equal(readAllowed({ allowedFeatures: { addProduct: true } }).scannerEnabled, true, 'empresas existentes no lo pierden')
+  assert.equal(readAllowed({ allowedFeatures: { scannerEnabled: false } }).scannerEnabled, false)
+})
+
 test('readAllowed: solo true las claves permitidas explícitamente', () => {
   const allowed = readAllowed({ allowedFeatures: { whatsappCatalog: true, markerEditor: false } })
   assert.equal(allowed.whatsappCatalog, true)

@@ -34,6 +34,7 @@ mfeRouter.get('/config-schema', (_req, res) => {
       { key: 'addProduct', label: 'Agregar producto', type: 'boolean', default: true, hint: 'Acción "Agregar producto" en el registro.' },
       { key: 'selectImage', label: 'Seleccionar imagen', type: 'boolean', default: true, hint: 'Acción "Seleccionar imagen" (galería) en el registro.' },
       { key: 'pasteImage', label: 'Pegar imagen', type: 'boolean', default: true, hint: 'Acción "Pegar imagen" (portapapeles) en el registro.' },
+      { key: 'scannerEnabled', label: 'Escáner de códigos', type: 'boolean', default: true, hint: 'Cámara lectora, botón SCAN de PDA y lectores conectados. Las fotos siguen disponibles.' },
       { key: 'operationTypesLimit', label: 'Límite de tipos de operación', type: 'number', default: 0, hint: '0 = sin límite.' },
     ],
   })
