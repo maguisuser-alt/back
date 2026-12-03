@@ -19,6 +19,7 @@
 import { WhatsAppSessionManager, toJid as toJidShared } from '../../../whatsapp/session-manager.js'
 import { getDb } from './mongodb.js'
 import { toDirectImageUrl } from './image-url.js'
+import { mapLimit } from './wa-message.js'
 
 const MESSAGES_COLLECTION = 'whatsapp_messages'
 
@@ -224,21 +225,43 @@ async function sendNativeAlbum(
   if (!parentKey) return null
 
   let count = 0
-  for (let i = 0; i < buffers.length; i++) {
+  let captionSent = false
+  const failed: number[] = []
+  const sendOne = async (i: number): Promise<boolean> => {
+    // El texto va en la PRIMERA foto que sale (WhatsApp lo muestra bajo la
+    // cuadrícula). Antes iba fijo en la foto 0: si esa fallaba se perdían los
+    // datos del producto.
+    const withCaption = Boolean(caption) && !captionSent
     try {
       await manager.sendContent(companyId, userId, to, {
         image: buffers[i],
         albumParentKey: parentKey,
-        // El texto en la primera foto del álbum: WhatsApp lo muestra bajo la cuadrícula.
-        ...(i === 0 && caption ? { caption } : {}),
+        ...(withCaption ? { caption } : {}),
       })
       count++
+      if (withCaption) captionSent = true
+      return true
     } catch (err) {
       console.error(`[whatsapp:trazabilidad] Álbum nativo: fallo al enviar la foto ${i}:`, err)
+      return false
     }
-    if (i < buffers.length - 1) await new Promise((resolve) => setTimeout(resolve, 250))
+  }
+  for (let i = 0; i < buffers.length; i++) {
+    if (!(await sendOne(i))) failed.push(i)
+    if (i < buffers.length - 1) await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+  // Segunda pasada para las que fallaron (señal o socket saturado un instante).
+  if (failed.length) {
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    for (const i of failed) { await sendOne(i); await new Promise((resolve) => setTimeout(resolve, 300)) }
   }
   if (count === 0) throw new Error('No se pudo enviar ninguna foto del álbum. Revisa la conexión de WhatsApp.')
+  // Ninguna foto llevó el texto: se manda aparte para no perder los datos.
+  if (caption && !captionSent) {
+    try { await manager.sendContent(companyId, userId, to, { text: caption }) } catch (err) {
+      console.error('[whatsapp:trazabilidad] No se pudo enviar el texto del álbum:', err)
+    }
+  }
   return { id: parentKey.id ?? null, count }
 }
 
@@ -261,20 +284,26 @@ export async function sendAlbum(
   //    enviar; si tras el margen sigue caída, lanza un error claro con guía.
   await manager.waitForOpen(companyId, userId)
 
-  // 1. Descarga TODAS las imágenes a Buffer primero (robusto). Las que no se
-  //    puedan descargar se omiten, pero no rompen el resto del álbum.
-  const buffers: Buffer[] = []
+  // 1. Descarga las imágenes a Buffer EN PARALELO (4 a la vez: antes una por
+  //    una, lo que hacía lento el envío de registros con muchas fotos). Las que
+  //    fallan se reintentan una vez más al final; si aun así no bajan se omiten
+  //    sin romper el resto del álbum.
+  const fetched = await mapLimit(images, 4, (im) => (typeof im === 'string' ? fetchImageBuffer(im) : Promise.resolve(im)))
   for (let i = 0; i < images.length; i++) {
     const im = images[i]
-    if (typeof im === 'string') {
-      const buf = await fetchImageBuffer(im)
-      if (buf) buffers.push(buf)
-      else console.error(`[whatsapp:trazabilidad] Imagen ${i} del álbum omitida: no se pudo descargar ${im}`)
-    } else {
-      buffers.push(im)
+    if (!fetched[i] && typeof im === 'string') {
+      fetched[i] = await fetchImageBuffer(im, 1)
+      if (!fetched[i]) console.error(`[whatsapp:trazabilidad] Imagen ${i} del álbum omitida: no se pudo descargar ${im}`)
     }
   }
-  if (buffers.length === 0) return { id: null, count: 0 }
+  const buffers = fetched.filter((b): b is Buffer => Boolean(b))
+  if (buffers.length === 0) {
+    // Sin fotos que mandar: al menos el texto (datos del producto) no se pierde.
+    if (caption) {
+      try { await manager.sendContent(companyId, userId, to, { text: caption }) } catch { /* se informa abajo */ }
+    }
+    return { id: null, count: 0 }
+  }
 
   // 1b. Álbum NATIVO: una sola burbuja
   //     con cuadrícula 2x2, "+N" y el texto debajo. Si el mensaje padre no se
@@ -298,6 +327,7 @@ export async function sendAlbum(
   //    manda justo después, como mensaje, para que quede debajo del grupo.
   let firstId: string | null = null
   let count = 0
+  const retryLater: number[] = []
   for (let i = 0; i < buffers.length; i++) {
     try {
       const res = await manager.sendContent<{ key: { id: string } }>(companyId, userId, to, {
@@ -307,12 +337,27 @@ export async function sendAlbum(
       count++
     } catch (err) {
       console.error(`[whatsapp:trazabilidad] Fallo al enviar imagen ${i} del grupo:`, err)
+      retryLater.push(i)
     }
     // Pausa breve entre imágenes: suficiente para que WhatsApp las agrupe sin
     // saturar la conexión.
     if (i < buffers.length - 1) {
       const delay = buffers.length > 5 ? 400 : 600
       await new Promise((resolve) => setTimeout(resolve, delay))
+    }
+  }
+  // Segunda pasada para las que fallaron.
+  if (retryLater.length) {
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    for (const i of retryLater) {
+      try {
+        const res = await manager.sendContent<{ key: { id: string } }>(companyId, userId, to, { image: buffers[i] })
+        if (count === 0) firstId = res?.key?.id ?? null
+        count++
+      } catch (err) {
+        console.error(`[whatsapp:trazabilidad] Reintento fallido de la imagen ${i} del grupo:`, err)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400))
     }
   }
   // Si no se pudo enviar NINGUNA imagen (p. ej. conexión caída a mitad), es un
