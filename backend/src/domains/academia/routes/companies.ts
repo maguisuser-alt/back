@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { resolveAllowedModules, resolvePermissionLevels } from '../lib/access.js'
 import { readDatabase } from '../lib/database.js'
 import { requireAuth } from '../middleware/auth.js'
+import { publicUser } from '../lib/security.js'
 
 export const companiesRouter = Router()
 companiesRouter.use(requireAuth)
@@ -31,6 +32,10 @@ companiesRouter.get('/management', async (request, response) => {
 
   const users = db.users.filter((u) => u.companyId === companyId)
   const locations = db.locations.filter((l) => l.companyId === companyId)
+  // La lista de personas solo para la coordinación y nunca con biometría ni
+  // credenciales (antes cualquier rol, incluso un estudiante, la recibía completa).
+  const role = request.authUser!.role
+  const canListUsers = role === 'admin' || role === 'supervisor'
 
   response.json({
     company,
@@ -52,7 +57,7 @@ companiesRouter.get('/management', async (request, response) => {
       totalGrupos: db.academicGroups.filter((g) => g.companyId === companyId).length,
       totalAsignaturas: db.subjects.filter((s) => s.companyId === companyId).length,
     },
-    users,
+    users: canListUsers ? users.map((u) => publicUser(u as unknown as Record<string, unknown>)) : [],
     locations,
   })
 })

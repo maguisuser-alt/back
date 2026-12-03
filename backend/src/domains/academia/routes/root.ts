@@ -5,12 +5,29 @@ import { deleteCompany } from '../lib/database.js'
 import { getCompaniesCollection, getUsersCollection, getDb } from '../lib/mongodb.js'
 import { requireAuth, requireRoot } from '../middleware/auth.js'
 import type { AccessModule } from '../types.js'
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { createAttemptLimiter } from '../lib/staff-link.js'
 
 export const rootRouter = Router()
 
+/** Comparación en tiempo constante (no revela cuántos caracteres coinciden). */
+function safeEqual(a: string, b: string): boolean {
+  const ha = createHash('sha256').update(String(a)).digest()
+  const hb = createHash('sha256').update(String(b)).digest()
+  return timingSafeEqual(ha, hb)
+}
+
 // ── Credenciales root ───────────────────────────────────────────────────────
+// TRANSICIÓN: sin ROOT_PASSWORD se usa el valor histórico para no cortar el
+// acceso. Defínela en Render (Environment) y este valor deja de usarse.
 const ROOT_USERNAME = process.env.ROOT_USERNAME ?? 'root'
 const ROOT_PASSWORD = process.env.ROOT_PASSWORD ?? '1192920673J'
+if (!process.env.ROOT_PASSWORD) {
+  console.warn('[academia/root] ROOT_PASSWORD no está definida: se usa la contraseña por defecto del código. Defínela en el servidor.')
+}
+
+/** 5 intentos fallidos por IP cada 15 minutos (antes sin límite). */
+const rootAttempts = createAttemptLimiter({ max: 5, windowMs: 15 * 60_000 })
 
 // ── POST /api/root/login ────────────────────────────────────────────────────
 rootRouter.post('/login', (request, response) => {
@@ -19,10 +36,18 @@ rootRouter.post('/login', (request, response) => {
     response.status(400).json({ message: 'Usuario y contraseña son requeridos.' })
     return
   }
-  if (username !== ROOT_USERNAME || password !== ROOT_PASSWORD) {
+  const ipKey = `ip:${request.ip ?? 'unknown'}`
+  const wait = rootAttempts.blockedFor(ipKey, Date.now())
+  if (wait > 0) {
+    response.status(429).json({ message: `Demasiados intentos. Espera ${Math.ceil(wait / 60_000)} minuto(s).` })
+    return
+  }
+  if (!safeEqual(username, ROOT_USERNAME) || !safeEqual(password, ROOT_PASSWORD)) {
+    rootAttempts.fail(ipKey, Date.now())
     response.status(401).json({ message: 'Credenciales root inválidas.' })
     return
   }
+  rootAttempts.reset(ipKey)
   const token = signToken({ userId: 'root', companyId: 'root', role: 'root' })
   response.json({ token, user: { role: 'root', username: 'root' } })
 })

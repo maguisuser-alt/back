@@ -91,6 +91,14 @@ authRouter.post('/embed', async (request, response) => {
  * Crea una institución educativa y su administrador principal.
  */
 authRouter.post('/register-institution', async (request, response) => {
+  // Registro público cerrado: cualquiera podía crear una institución, y el
+  // admin quedaba sin PIN (quien conociera su documento podía tomar la cuenta).
+  // Las instituciones se crean desde turnos o desde el panel root. Para
+  // reabrirlo (p. ej. en desarrollo): ALLOW_PUBLIC_INSTITUTION_SIGNUP=true.
+  if (process.env.ALLOW_PUBLIC_INSTITUTION_SIGNUP !== 'true') {
+    response.status(403).json({ message: 'El registro de instituciones se hace desde el panel de administración. Contacta a soporte.' })
+    return
+  }
   try {
     const {
       institucion,

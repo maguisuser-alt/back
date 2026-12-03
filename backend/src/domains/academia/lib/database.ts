@@ -4,6 +4,7 @@
  * helpers CRUD persisten directamente en Mongo.
  */
 import { nanoid } from 'nanoid'
+import { lateMinutes, signQrToken, verifyQrToken } from './security.js'
 import {
   getAcademicCoursesCollection,
   getAcademicEventsCollection,
@@ -395,37 +396,28 @@ export async function createFaceVerificationLog(log: Omit<FaceVerificationLog, '
 
 // ── Helpers académicos ───────────────────────────────────────────────────────
 
+/** Minutos de tardanza con la hora de la institución (antes: hora del servidor, UTC). */
 export function calcularMinutosTardanza(
   horaInicioSesion: string,
   horaIngresoISO: string,
   toleranciaMin = 0,
+  timezone = 'America/Bogota',
 ): number {
   try {
-    const [h, m] = horaInicioSesion.split(':').map(Number)
-    const inicio = new Date(horaIngresoISO)
-    inicio.setHours(h, m, 0, 0)
-    const ingreso = new Date(horaIngresoISO)
-    const diffMin = Math.round((ingreso.getTime() - inicio.getTime()) / 60000)
-    return Math.max(0, diffMin - toleranciaMin)
+    return lateMinutes(horaInicioSesion, horaIngresoISO, toleranciaMin, timezone)
   } catch {
     return 0
   }
 }
 
+/** QR de la sesión FIRMADO (HMAC): sin la clave del servidor no se puede fabricar. */
 export function generarQrTokenSesion(sessionId: string, companyId: string, expiracionMin = 30): { token: string; payload: string; expiracion: string } {
   const expiracion = new Date(Date.now() + expiracionMin * 60_000).toISOString()
-  const payload = JSON.stringify({ sessionId, companyId, exp: expiracion, nonce: nanoid(8) })
-  const token = Buffer.from(payload).toString('base64url')
-  return { token, payload, expiracion }
+  const data = { sessionId, companyId, exp: expiracion, nonce: nanoid(8) }
+  const token = signQrToken(data)
+  return { token, payload: JSON.stringify(data), expiracion }
 }
 
 export function validarQrTokenSesion(token: string): { sessionId: string; companyId: string } | null {
-  try {
-    const decoded = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as { sessionId?: string; companyId?: string; exp?: string }
-    if (!decoded.sessionId || !decoded.companyId || !decoded.exp) return null
-    if (new Date(decoded.exp) < new Date()) return null
-    return { sessionId: decoded.sessionId, companyId: decoded.companyId }
-  } catch {
-    return null
-  }
+  return verifyQrToken(token)
 }

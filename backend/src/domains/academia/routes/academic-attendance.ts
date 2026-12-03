@@ -18,6 +18,7 @@ import {
   validarQrTokenSesion,
 } from '../lib/database.js'
 import { registerFace, verifyFace } from '../lib/face-recognition.js'
+import { canViewStudent, isTeacherOfGroup } from '../lib/security.js'
 import { checkWithinLocation, todayInTimezone } from '../lib/geo.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { readLocalUser } from '../lib/database.js'
@@ -96,7 +97,7 @@ academicAttendanceRouter.post('/student/ingreso-qr', async (req, res) => {
   const db = await readDatabase()
   const user = db.users.find((u) => u.id === req.authUser!.userId)
   if (!user) return res.status(404).json({ message: 'Usuario no encontrado.' })
-  if (user.role !== 'estudiante' && user.role !== 'admin' && user.role !== 'docente') {
+  if (user.role !== 'estudiante') {
     return res.status(403).json({ message: 'Solo estudiantes pueden registrar ingreso por QR.' })
   }
   const companyId = user.companyId || req.authUser!.companyId
@@ -109,11 +110,15 @@ academicAttendanceRouter.post('/student/ingreso-qr', async (req, res) => {
   }
 
   const grupo = db.academicGroups.find((g) => g.id === session.academicGroupId)
-  if (!grupo || (user.role === 'estudiante' && !grupo.estudianteUserIds.includes(user.id))) {
+  if (!grupo || !grupo.estudianteUserIds.includes(user.id)) {
     return res.status(403).json({ message: 'No perteneces a este grupo académico.' })
   }
 
   const company = db.companies.find((c) => c.id === companyId)
+  // El QR solo sirve el día de la clase (en la hora de la institución).
+  if (session.fecha !== todayInTimezone(company?.settings.timezone)) {
+    return res.status(409).json({ message: 'Este QR es de una clase de otro día.' })
+  }
   const tolerancia = session.toleranciaIngresoMin ?? company?.settings.toleranciaIngresoMin ?? 15
   const maxTardanza = 30
 
@@ -129,12 +134,14 @@ academicAttendanceRouter.post('/student/ingreso-qr', async (req, res) => {
         confidence: resultado.confidence,
       })
     }
-    validacionIngreso = 'biometrico_ok'
-    confianzaRostro = resultado.confidence
+    // Sin servicio facial (o sin rostro registrado) no hubo verificación real:
+    // el ingreso queda pendiente de validar por el docente o coordinador.
+    validacionIngreso = resultado.model === 'bypass' ? 'pendiente' : 'biometrico_ok'
+    confianzaRostro = resultado.model === 'bypass' ? undefined : resultado.confidence
   }
 
   const ahora = new Date().toISOString()
-  const minutosTardanza = calcularMinutosTardanza(session.horaInicio, ahora, tolerancia)
+  const minutosTardanza = calcularMinutosTardanza(session.horaInicio, ahora, tolerancia, company?.settings.timezone)
   const estadoBase = calcularEstadoAsistenciaPorTardanza(minutosTardanza, maxTardanza)
 
   const att = await upsertStudentAttendance(
@@ -187,9 +194,14 @@ academicAttendanceRouter.post('/student/ingreso-biometrico', async (req, res) =>
     })
   }
 
+  // Sin servicio facial (o sin rostro registrado) la foto NO se verificó:
+  // el ingreso se guarda como pendiente para que lo valide el docente o
+  // coordinador, en vez de marcarlo como "biométrico OK".
+  const rostroVerificado = resultado.model !== 'bypass'
+
   // Registrar log biométrico
   await createFaceVerificationLog({
-    verified: resultado.verified,
+    verified: rostroVerificado && resultado.verified,
     confidence: resultado.confidence,
     distance: resultado.distance,
     method: 'ingreso_clase',
@@ -240,7 +252,7 @@ academicAttendanceRouter.post('/student/ingreso-biometrico', async (req, res) =>
   const company = db.companies.find((c) => c.id === companyId)
   const tolerancia = session.toleranciaIngresoMin ?? company?.settings.toleranciaIngresoMin ?? 15
   const ahora = new Date().toISOString()
-  const minutosTardanza = calcularMinutosTardanza(session.horaInicio, ahora, tolerancia)
+  const minutosTardanza = calcularMinutosTardanza(session.horaInicio, ahora, tolerancia, company?.settings.timezone)
   const estadoBase = calcularEstadoAsistenciaPorTardanza(minutosTardanza, 30)
 
   const att = await upsertStudentAttendance(
@@ -256,7 +268,7 @@ academicAttendanceRouter.post('/student/ingreso-biometrico', async (req, res) =>
       estado: estadoBase,
       horaIngreso: ahora,
       metodo: 'biometrico_facial',
-      validacionIngreso: 'biometrico_ok',
+      validacionIngreso: rostroVerificado ? 'biometrico_ok' : 'pendiente',
       minutosTardanza,
       createdAt: ahora,
       updatedAt: ahora,
@@ -637,6 +649,19 @@ academicAttendanceRouter.post('/justificaciones', async (req, res) => {
   if (company?.settings.requiereExcusaFormal && String(tipo) === 'medica' && !documentoUrl) {
     return res.status(400).json({ message: 'La institución requiere documento soporte para excusas médicas.' })
   }
+  const fechas = (fechasAfectadas as unknown[]).map(String).filter((f) => /^\d{4}-\d{2}-\d{2}$/.test(f)).slice(0, 60)
+  if (fechas.length === 0) return res.status(400).json({ message: 'Indica al menos una fecha válida (AAAA-MM-DD).' })
+  // Solo enlaces http(s): evita guardar "javascript:" u otros esquemas peligrosos.
+  const docUrl = documentoUrl ? String(documentoUrl).trim() : ''
+  if (docUrl && !/^https?:\/\//i.test(docUrl)) return res.status(400).json({ message: 'El documento soporte debe ser un enlace http(s).' })
+  // Solo clases propias: del grupo del estudiante, o dictadas por el docente.
+  const misSesiones = (Array.isArray(sessionIds) ? sessionIds.map(String) : []).filter((sid) => {
+    const s = db.classSessions.find((x) => x.id === sid && x.companyId === companyId)
+    if (!s) return false
+    if (user.role === 'docente') return s.docenteUserId === user.id
+    const g = db.academicGroups.find((x) => x.id === s.academicGroupId)
+    return Boolean(g?.estudianteUserIds.includes(user.id))
+  }).slice(0, 100)
 
   const j = await createJustificacion({
     companyId,
@@ -644,10 +669,10 @@ academicAttendanceRouter.post('/justificaciones', async (req, res) => {
     solicitanteNombre: user.nombreCompleto,
     solicitanteRole: user.role,
     tipo: tipo as any,
-    motivo: String(motivo),
-    fechasAfectadas,
-    sessionIds: Array.isArray(sessionIds) ? sessionIds : undefined,
-    documentoUrl: documentoUrl ? String(documentoUrl) : undefined,
+    motivo: String(motivo).slice(0, 2000),
+    fechasAfectadas: fechas,
+    sessionIds: misSesiones.length ? misSesiones : undefined,
+    documentoUrl: docUrl || undefined,
     estado: 'pendiente',
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -667,6 +692,16 @@ academicAttendanceRouter.patch('/justificaciones/:id/revisar', adminOrDocente, a
 
   const j = db.justificaciones.find((x) => x.id === req.params.id && x.companyId === companyId) as Justificacion | undefined
   if (!j) return res.status(404).json({ message: 'Justificación no encontrada.' })
+  // Nadie aprueba sus propias excusas. Un docente solo revisa las de alumnos
+  // de sus grupos; las de docentes las revisa el administrador.
+  if (j.solicitanteUserId === currentUser?.id) {
+    return res.status(403).json({ message: 'No puedes revisar tu propia justificación.' })
+  }
+  if (req.authUser!.role === 'docente') {
+    const esAlumnoSuyo = j.solicitanteRole === 'estudiante'
+      && db.academicGroups.some((g) => g.companyId === companyId && isTeacherOfGroup(g, req.authUser!.userId) && g.estudianteUserIds.includes(j.solicitanteUserId))
+    if (!esAlumnoSuyo) return res.status(403).json({ message: 'Solo puedes revisar justificaciones de alumnos de tus grupos.' })
+  }
   if (estado && !['aprobada', 'rechazada'].includes(estado)) {
     return res.status(400).json({ message: 'Estado no válido (aprobada/rechazada).' })
   }
@@ -721,8 +756,18 @@ academicAttendanceRouter.patch('/alertas/:id', async (req, res) => {
   const companyId = currentUser?.companyId || req.authUser!.companyId
   const alerta = db.asistenciaAlertas.find((a) => a.id === req.params.id && a.companyId === companyId) as AsistenciaAlerta | undefined
   if (!alerta) return res.status(404).json({ message: 'Alerta no encontrada.' })
+  const role = req.authUser!.role
+  const esAdmin = role === 'admin' || role === 'supervisor'
+  // Docente/estudiante: solo sus propias alertas (las mismas que ve en el GET).
+  if (!esAdmin && alerta.usuarioAfectadoId !== currentUser?.id) {
+    return res.status(404).json({ message: 'Alerta no encontrada.' })
+  }
 
   const { leida, resuelta } = req.body ?? {}
+  // "Resuelta" es una decisión de la coordinación, no del afectado.
+  if (resuelta !== undefined && !esAdmin) {
+    return res.status(403).json({ message: 'Solo la coordinación puede marcar una alerta como resuelta.' })
+  }
   if (leida !== undefined) {
     alerta.leida = Boolean(leida)
     alerta.leidaPor = currentUser?.id
@@ -758,8 +803,14 @@ academicAttendanceRouter.post('/face/register-enhanced', async (req, res) => {
     }>
     livenessChallenges?: LivenessChallenge[]
   }
-  if (!Array.isArray(fotos) || fotos.length === 0) {
-    return res.status(400).json({ message: 'Se requiere al menos una foto para registro.' })
+  if (!Array.isArray(fotos) || fotos.length === 0 || fotos.length > 10) {
+    return res.status(400).json({ message: 'Envía entre 1 y 10 fotos para el registro.' })
+  }
+  // Una vez registrado, el rostro no se puede reemplazar sin autorización del
+  // administrador (allowFaceReRegister): evita registrar la cara de otra persona.
+  const yaRegistrado = (user.faceProfile?.faceDescriptors?.length ?? 0) > 0 || Boolean(user.faceDescriptor)
+  if (yaRegistrado && !user.allowFaceReRegister) {
+    return res.status(409).json({ message: 'Tu rostro ya está registrado. Pide al administrador que habilite un nuevo registro.' })
   }
 
   const ahora = new Date().toISOString()
@@ -853,6 +904,11 @@ academicAttendanceRouter.get('/student/:userId/porcentaje-asistencia', async (re
   const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
   const companyId = currentUser?.companyId || req.authUser!.companyId
   const { from, to, subjectId, academicGroupId } = req.query
+  // Estudiante: solo el suyo. Docente: alumnos de sus grupos. Coordinación: todos.
+  const groupsOfCompany = db.academicGroups.filter((g) => g.companyId === companyId)
+  if (!canViewStudent({ role: req.authUser!.role, userId: req.authUser!.userId }, req.params.userId, groupsOfCompany)) {
+    return res.status(403).json({ message: 'No puedes ver la asistencia de este estudiante.' })
+  }
 
   let atributos = db.studentAttendances.filter((a) => a.companyId === companyId && a.estudianteUserId === req.params.userId)
   if (typeof from === 'string' && from) atributos = atributos.filter((a) => a.fecha >= from)

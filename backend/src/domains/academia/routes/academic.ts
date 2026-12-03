@@ -26,6 +26,7 @@ import {
 } from '../lib/database.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { clearPin, syncStaffFromTurnos, usersWithPin } from '../lib/turnos-link.js'
+import { isTeacherOfGroup, isTeacherOfSession, localDateTimeToMs, publicUser } from '../lib/security.js'
 import type {
   AcademicEvent,
   AcademicGroup,
@@ -212,11 +213,11 @@ academicRouter.get('/groups', async (req, res) => {
 
   const groups = db.academicGroups.filter((g) => {
     if (g.companyId !== companyId) return false
-    // Docente solo ve sus grupos
-    if (role === 'docente' && g.docenteUserId !== userId) return false
+    // Docente solo ve sus grupos (principal o secundario)
+    if (role === 'docente' && !isTeacherOfGroup(g, userId)) return false
     // Estudiante solo ve grupos a los que pertenece
     if (role === 'estudiante' && !g.estudianteUserIds.includes(userId)) return false
-    if (typeof docenteUserId === 'string' && docenteUserId && g.docenteUserId !== docenteUserId) return false
+    if (typeof docenteUserId === 'string' && docenteUserId && !isTeacherOfGroup(g, docenteUserId)) return false
     if (typeof courseId === 'string' && courseId && g.courseId !== courseId) return false
     if (typeof subjectId === 'string' && subjectId && g.subjectId !== subjectId) return false
     return true
@@ -230,6 +231,16 @@ academicRouter.get('/groups/:id', async (req, res) => {
   const companyId = resolveCompanyIdForUser(db, currentUser)
   const group = db.academicGroups.find((g) => g.id === req.params.id && g.companyId === companyId)
   if (!group) return res.status(404).json({ message: 'Grupo no encontrado.' })
+  const role = req.authUser!.role
+  const userId = req.authUser!.userId
+  // Docente: solo sus grupos. Estudiante: solo los suyos y sin datos de los compañeros.
+  if (role === 'docente' && !isTeacherOfGroup(group, userId)) return res.status(404).json({ message: 'Grupo no encontrado.' })
+  if (role === 'estudiante') {
+    if (!group.estudianteUserIds.includes(userId)) return res.status(404).json({ message: 'Grupo no encontrado.' })
+    const { estudianteUserIds: _omit, ...rest } = group
+    const docente = db.users.find((u) => u.id === group.docenteUserId)
+    return res.json({ ...rest, docenteNombreCompleto: docente?.nombreCompleto })
+  }
   // Enriquecer con estudiantes
   const estudiantes = db.users.filter((u) => group.estudianteUserIds.includes(u.id))
     .map((u) => ({ id: u.id, nombreCompleto: u.nombreCompleto, codigo: u.estudiante?.codigo, numeroDocumento: u.numeroDocumento }))
@@ -494,13 +505,42 @@ academicRouter.patch('/groups/:id', adminOrDocente, async (req, res) => {
   const companyId = resolveCompanyIdForUser(db, currentUser)
   const group = db.academicGroups.find((g) => g.id === req.params.id && g.companyId === companyId) as AcademicGroup | undefined
   if (!group) return res.status(404).json({ message: 'Grupo no encontrado.' })
-  if (req.authUser!.role === 'docente' && group.docenteUserId !== req.authUser!.userId) {
+  const isDocente = req.authUser!.role === 'docente'
+  if (isDocente && !isTeacherOfGroup(group, req.authUser!.userId)) {
     return res.status(403).json({ message: 'No eres el docente de este grupo.' })
   }
 
-  const body = req.body ?? {}
-  const fields: (keyof AcademicGroup)[] = ['nombre', 'codigo', 'horaInicio', 'horaFin', 'fechaInicio', 'fechaFin', 'diasSemana']
-  for (const f of fields) if (body[f] !== undefined) (group as any)[f] = body[f]
+  const rawBody = req.body ?? {}
+  // El docente solo puede ajustar la lista de alumnos de su grupo; docentes,
+  // horario, fechas y datos del grupo los cambia el administrador.
+  const body: Record<string, any> = isDocente
+    ? (Array.isArray(rawBody.estudianteUserIds) ? { estudianteUserIds: rawBody.estudianteUserIds } : {})
+    : rawBody
+  if (isDocente && Object.keys(rawBody).some((k) => k !== 'estudianteUserIds')) {
+    return res.status(403).json({ message: 'Solo el administrador puede cambiar docentes, horario o datos del grupo.' })
+  }
+
+  const isDate = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
+  const isTime = (v: unknown) => typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v)
+  for (const f of ['fechaInicio', 'fechaFin'] as const) {
+    if (body[f] !== undefined && !isDate(body[f])) return res.status(400).json({ message: `${f} debe tener el formato AAAA-MM-DD.` })
+  }
+  for (const f of ['horaInicio', 'horaFin'] as const) {
+    if (body[f] !== undefined && !isTime(body[f])) return res.status(400).json({ message: `${f} debe tener el formato HH:mm.` })
+  }
+  const fechaInicio = body.fechaInicio ?? group.fechaInicio
+  const fechaFin = body.fechaFin ?? group.fechaFin
+  if (fechaInicio && fechaFin && fechaInicio > fechaFin) return res.status(400).json({ message: 'La fecha de inicio no puede ser posterior a la de fin.' })
+  if (body.nombre !== undefined) {
+    const n = String(body.nombre).trim().slice(0, 120)
+    if (!n) return res.status(400).json({ message: 'El nombre del grupo es obligatorio.' })
+    group.nombre = n
+  }
+  if (body.codigo !== undefined) group.codigo = String(body.codigo).trim().slice(0, 40)
+  for (const f of ['horaInicio', 'horaFin', 'fechaInicio', 'fechaFin'] as const) {
+    if (body[f] !== undefined) (group as any)[f] = body[f]
+  }
+  if (Array.isArray(body.diasSemana)) group.diasSemana = body.diasSemana.map(String).slice(0, 7) as any
 
   if (body.ubicacionId) {
     const loc = db.locations.find((l) => l.id === body.ubicacionId && l.companyId === companyId)
@@ -566,7 +606,8 @@ academicRouter.patch('/groups/:id', adminOrDocente, async (req, res) => {
     // asistencias ni las pasadas). "Hoy" se calcula en zona horaria de la academia.
     if (Array.isArray(body.horario)) {
       const prunedDb = await readDatabase()
-      sesionesEliminadas = await pruneOrphanSessions(prunedDb, companyId, group, todayInTimezone())
+      const tzCompany = prunedDb.companies.find((c) => c.id === companyId)
+      sesionesEliminadas = await pruneOrphanSessions(prunedDb, companyId, group, todayInTimezone(tzCompany?.settings.timezone))
     }
   }
 
@@ -661,10 +702,22 @@ academicRouter.get('/sessions/:id', async (req, res) => {
   const companyId = resolveCompanyIdForUser(db, currentUser)
   const session = db.classSessions.find((s) => s.id === req.params.id && s.companyId === companyId)
   if (!session) return res.status(404).json({ message: 'Sesión no encontrada.' })
+  const grupo = db.academicGroups.find((g) => g.id === session.academicGroupId)
+  const role = req.authUser!.role
+  const userId = req.authUser!.userId
+  if (role === 'docente' && !isTeacherOfSession(session, grupo, userId)) {
+    return res.status(404).json({ message: 'Sesión no encontrada.' })
+  }
+  if (role === 'estudiante') {
+    // El estudiante ve la clase y SOLO su propia asistencia (no la de sus compañeros).
+    if (!grupo || !grupo.estudianteUserIds.includes(userId)) return res.status(404).json({ message: 'Sesión no encontrada.' })
+    const mine = db.studentAttendances.find((a) => a.sessionId === session.id && a.estudianteUserId === userId) ?? null
+    const { qrToken: _q, qrPayload: _p, asistenciaResumen: _r, ...rest } = session as ClassSession & Record<string, unknown>
+    return res.json({ ...rest, miAsistencia: mine })
+  }
 
   const attendances = db.studentAttendances.filter((a) => a.sessionId === session.id)
   const instructorAtt = db.instructorAttendances.find((a) => a.sessionId === session.id)
-  const grupo = db.academicGroups.find((g) => g.id === session.academicGroupId)
   const estudiantes = grupo
     ? grupo.estudianteUserIds.map((uid) => {
       const u = db.users.find((x) => x.id === uid)
@@ -693,13 +746,22 @@ academicRouter.post('/sessions', adminOrDocente, async (req, res) => {
   const group = db.academicGroups.find((g) => g.id === academicGroupId && g.companyId === companyId)
   if (!group) return res.status(404).json({ message: 'Grupo académico no encontrado.' })
 
-  if (req.authUser!.role === 'docente' && group.docenteUserId !== req.authUser!.userId) {
+  if (req.authUser!.role === 'docente' && !isTeacherOfGroup(group, req.authUser!.userId)) {
     return res.status(403).json({ message: 'No eres el docente de este grupo.' })
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fecha)) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(horaInicio))
+      || (horaFin && !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(horaFin)))) {
+    return res.status(400).json({ message: 'Fecha (AAAA-MM-DD) u hora (HH:mm) inválida.' })
+  }
+  if (horaFin && String(horaFin) <= String(horaInicio)) {
+    return res.status(400).json({ message: 'La hora de fin debe ser posterior a la de inicio.' })
   }
 
   const subject = db.subjects.find((s) => s.id === group.subjectId)
   const ubicacion = ubicacionId ? db.locations.find((l) => l.id === ubicacionId && l.companyId === companyId) : undefined
-  const docente = db.users.find((u) => u.id === group.docenteUserId)
+  // Si la crea un docente (principal o secundario), la clase es suya.
+  const docenteId = req.authUser!.role === 'docente' ? req.authUser!.userId : group.docenteUserId
+  const docente = db.users.find((u) => u.id === docenteId)
 
   const session = await createClassSession({
     companyId,
@@ -707,7 +769,7 @@ academicRouter.post('/sessions', adminOrDocente, async (req, res) => {
     academicGroupNombre: group.nombre,
     subjectId: group.subjectId,
     subjectNombre: subject?.nombre,
-    docenteUserId: group.docenteUserId,
+    docenteUserId: docenteId,
     docenteNombre: docente?.nombreCompleto,
     fecha: String(fecha),
     horaInicio: String(horaInicio),
@@ -736,11 +798,21 @@ academicRouter.post('/sessions/bulk-generate', adminOrDocente, async (req, res) 
   const companyId = resolveCompanyIdForUser(db, currentUser)
   const group = db.academicGroups.find((g) => g.id === academicGroupId && g.companyId === companyId)
   if (!group) return res.status(404).json({ message: 'Grupo no encontrado.' })
-  if (req.authUser!.role === 'docente' && group.docenteUserId !== req.authUser!.userId) {
+  if (req.authUser!.role === 'docente' && !isTeacherOfGroup(group, req.authUser!.userId)) {
     return res.status(403).json({ message: 'No eres el docente de este grupo.' })
   }
+  // Rango válido y acotado: antes un rango de años creaba miles de clases.
+  const fi = String(fechaInicio)
+  const ff = String(fechaFin)
+  const msI = Date.parse(`${fi}T00:00:00Z`)
+  const msF = Date.parse(`${ff}T00:00:00Z`)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fi) || !/^\d{4}-\d{2}-\d{2}$/.test(ff) || !Number.isFinite(msI) || !Number.isFinite(msF)) {
+    return res.status(400).json({ message: 'Las fechas deben tener el formato AAAA-MM-DD.' })
+  }
+  if (msF < msI) return res.status(400).json({ message: 'La fecha de fin no puede ser anterior a la de inicio.' })
+  if ((msF - msI) / 86_400_000 > 400) return res.status(400).json({ message: 'El rango máximo es de 400 días (un año lectivo).' })
 
-  const creadas = await generateSessionsForGroup(db, companyId, group, String(fechaInicio), String(fechaFin))
+  const creadas = await generateSessionsForGroup(db, companyId, group, fi, ff)
   res.status(201).json({ creadas })
 })
 
@@ -755,8 +827,33 @@ academicRouter.patch('/sessions/:id', adminOrDocente, async (req, res) => {
   }
 
   const body = req.body ?? {}
-  const fields: (keyof ClassSession)[] = ['fecha', 'horaInicio', 'horaFin', 'tema', 'observaciones', 'toleranciaIngresoMin', 'tipoEvento', 'estado']
-  for (const f of fields) if (body[f] !== undefined) (session as any)[f] = body[f]
+  // El estado NO se cambia aquí: va por /sessions/:id/estado, que valida las
+  // transiciones y la regla de cancelar con 30 min de anticipación.
+  if (body.estado !== undefined && body.estado !== session.estado) {
+    return res.status(400).json({ message: 'Para cambiar el estado usa la acción Finalizar / Cancelar / Reabrir.' })
+  }
+  if (body.fecha !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(body.fecha))) {
+    return res.status(400).json({ message: 'La fecha debe tener el formato AAAA-MM-DD.' })
+  }
+  for (const f of ['horaInicio', 'horaFin'] as const) {
+    if (body[f] !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(body[f]))) {
+      return res.status(400).json({ message: `${f} debe tener el formato HH:mm.` })
+    }
+  }
+  if (body.fecha !== undefined) session.fecha = String(body.fecha)
+  if (body.horaInicio !== undefined) session.horaInicio = String(body.horaInicio)
+  if (body.horaFin !== undefined) session.horaFin = String(body.horaFin)
+  if (session.horaFin && session.horaInicio && session.horaFin <= session.horaInicio) {
+    return res.status(400).json({ message: 'La hora de fin debe ser posterior a la de inicio.' })
+  }
+  if (body.tema !== undefined) session.tema = String(body.tema).slice(0, 300)
+  if (body.observaciones !== undefined) session.observaciones = String(body.observaciones).slice(0, 1000)
+  if (body.toleranciaIngresoMin !== undefined) {
+    const t = Number(body.toleranciaIngresoMin)
+    if (!Number.isFinite(t) || t < 0 || t > 240) return res.status(400).json({ message: 'La tolerancia debe estar entre 0 y 240 minutos.' })
+    session.toleranciaIngresoMin = t
+  }
+  if (body.tipoEvento !== undefined) (session as any).tipoEvento = body.tipoEvento
   if (body.esVirtual !== undefined) session.esVirtual = Boolean(body.esVirtual)
 
   if (body.ubicacionId) {
@@ -822,13 +919,11 @@ academicRouter.post('/sessions/:id/estado', adminOrDocente, async (req, res) => 
 
   // Cancelar solo se permite hasta 30 min antes de la hora de inicio de la clase.
   if (nuevo === 'cancelada' && session.fecha && session.horaInicio) {
-    const [h, m] = session.horaInicio.split(':').map(Number)
-    if (!Number.isNaN(h) && !Number.isNaN(m)) {
-      const inicioMs = new Date(`${session.fecha}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00-05:00`).getTime()
-      const limiteMs = inicioMs - 30 * 60_000
-      if (Date.now() > limiteMs) {
-        return res.status(409).json({ message: 'Solo puedes cancelar hasta 30 minutos antes del inicio de la clase.' })
-      }
+    // Hora de la institución (antes −05:00 fijo).
+    const tz = db.companies.find((c) => c.id === companyId)?.settings.timezone
+    const inicioMs = localDateTimeToMs(session.fecha, session.horaInicio.slice(0, 5), tz)
+    if (Number.isFinite(inicioMs) && Date.now() > inicioMs - 30 * 60_000) {
+      return res.status(409).json({ message: 'Solo puedes cancelar hasta 30 minutos antes del inicio de la clase.' })
     }
   }
 
@@ -883,7 +978,8 @@ academicRouter.post('/sessions/:id/generate-qr', adminOrDocente, async (req, res
   }
 
   const { expiracionMin } = req.body ?? {}
-  const qr = generarQrTokenSesion(session.id, companyId, Number(expiracionMin) || 30)
+  const minutos = Math.min(240, Math.max(1, Number(expiracionMin) || 30))
+  const qr = generarQrTokenSesion(session.id, companyId, minutos)
   session.qrToken = qr.token
   session.qrPayload = qr.payload
   session.qrExpiracion = qr.expiracion
@@ -960,7 +1056,7 @@ academicRouter.post('/events', adminOrDocente, async (req, res) => {
   res.status(201).json(ev)
 })
 
-academicRouter.patch('/events/:id', adminOrDocente, async (req, res) => {
+academicRouter.patch('/events/:id', adminOnly, async (req, res) => {
   const db = await readDatabase()
   const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
   const companyId = resolveCompanyIdForUser(db, currentUser)
@@ -984,12 +1080,14 @@ academicRouter.patch('/events/:id', adminOrDocente, async (req, res) => {
 // REPORTES RÁPIDOS
 // ─────────────────────────────────────────────────────────────────────────────
 
-academicRouter.get('/dashboard-summary', async (req, res) => {
+// Resumen de la institución: no es para estudiantes (cifras de toda la institución).
+academicRouter.get('/dashboard-summary', requireRole(['admin', 'supervisor', 'docente']), async (req, res) => {
   const db = await readDatabase()
   const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
   const companyId = resolveCompanyIdForUser(db, currentUser)
 
-  const today = new Date().toISOString().slice(0, 10)
+  // "Hoy" en la zona de la institución (antes UTC: después de las 7 p. m. ya era mañana).
+  const today = todayInTimezone(db.companies.find((c) => c.id === companyId)?.settings.timezone)
   const hoy = db.classSessions.filter((s) => s.companyId === companyId && s.fecha === today)
   const totalEstudiantes = db.users.filter((u) => u.companyId === companyId && u.role === 'estudiante' && u.activa).length
   const totalDocentes = db.users.filter((u) => u.companyId === companyId && u.role === 'docente' && u.activa).length
@@ -998,9 +1096,10 @@ academicRouter.get('/dashboard-summary', async (req, res) => {
   // % asistencia promedio (últimas 2 semanas)
   const twoWeeks = new Date(Date.now() - 14 * 864e5).toISOString().slice(0, 10)
   const attsRecientes = db.studentAttendances.filter((a) => a.companyId === companyId && a.fecha >= twoWeeks)
-  const totalAtts = attsRecientes.length || 1
+  const totalAtts = attsRecientes.length
   const presentes = attsRecientes.filter((a) => a.estado === 'presente' || a.estado === 'tardanza').length
-  const porcentajeAsistencia = Math.round((presentes / totalAtts) * 1000) / 10
+  // Sin registros no hay porcentaje (antes salía 0 % como si todos faltaran).
+  const porcentajeAsistencia = totalAtts ? Math.round((presentes / totalAtts) * 1000) / 10 : null
 
   res.json({
     totalEstudiantes,
@@ -1027,18 +1126,27 @@ academicRouter.get('/people', requireRole(['admin', 'supervisor', 'docente']), a
 
   // Institución vinculada a turnos: los docentes son los empleados de turnos.
   const company = db.companies.find((c) => c.id === companyId)
-  if (company?.externalId && role !== 'estudiante') {
+  if (company?.externalId && role !== 'estudiante' && req.authUser!.role !== 'docente') {
     try { await syncStaffFromTurnos(company); db = await readDatabase() } catch (err) {
       console.warn('[academia] No se pudieron traer los empleados de turnos:', err instanceof Error ? err.message : err)
     }
   }
 
   const query = typeof q === 'string' ? q.trim().toLowerCase() : ''
+  // Docente: solo los alumnos de sus grupos (y él mismo), no toda la institución.
+  const viewerIsDocente = req.authUser!.role === 'docente'
+  const misAlumnos = new Set<string>()
+  if (viewerIsDocente) {
+    for (const g of db.academicGroups) {
+      if (g.companyId === companyId && isTeacherOfGroup(g, req.authUser!.userId)) g.estudianteUserIds.forEach((id) => misAlumnos.add(id))
+    }
+  }
   const people = db.users
     // Empleados que ya no están activos en turnos no se listan.
     .filter((u) => !(u.externalUserId && u.activa === false))
     .filter((u) => {
       if (u.companyId !== companyId) return false
+      if (viewerIsDocente && u.id !== req.authUser!.userId && !misAlumnos.has(u.id)) return false
       if (typeof role === 'string' && role && u.role !== role) return false
       if (role === undefined && !['docente', 'estudiante'].includes(u.role)) return false
       if (query) {
@@ -1165,15 +1273,30 @@ academicRouter.patch('/people/:userId', adminOnly, async (req, res) => {
   if (body.correo !== undefined) user.correo = String(body.correo)
   if (body.telefono !== undefined) user.telefono = body.telefono ? String(body.telefono) : undefined
   if (body.activa !== undefined) user.activa = Boolean(body.activa)
+  // Solo campos conocidos (antes se mezclaba cualquier objeto del cliente).
+  const pick = (src: unknown, keys: string[]) => {
+    const out: Record<string, string> = {}
+    if (src && typeof src === 'object') {
+      for (const k of keys) {
+        const v = (src as Record<string, unknown>)[k]
+        if (v !== undefined && v !== null) out[k] = String(v).slice(0, 120)
+      }
+    }
+    return out
+  }
   if (user.role === 'docente' && body.docente) {
-    user.docente = { ...(user.docente ?? {}), ...body.docente }
+    user.docente = { ...(user.docente ?? {}), ...pick(body.docente, ['codigo', 'titulo', 'especialidad']) } as typeof user.docente
   }
   if (user.role === 'estudiante' && body.estudiante) {
-    user.estudiante = { ...(user.estudiante ?? {}), ...body.estudiante }
+    const est = pick(body.estudiante, ['codigo', 'cursoId', 'fechaIngreso'])
+    if (est.cursoId && !db.academicCourses.some((c) => c.id === est.cursoId && c.companyId === companyId)) {
+      return res.status(400).json({ message: 'El curso indicado no existe en la institución.' })
+    }
+    user.estudiante = { ...(user.estudiante ?? {}), ...est } as typeof user.estudiante
   }
 
   await updateUser(user)
-  res.json(user)
+  res.json(publicUser(user as unknown as Record<string, unknown>))
 })
 
 /** DELETE /api/academic/people/:userId — elimina un docente/estudiante */
@@ -1186,11 +1309,23 @@ academicRouter.delete('/people/:userId', adminOnly, async (req, res) => {
   if (user.id === req.authUser!.userId) return res.status(403).json({ message: 'No puedes eliminar tu propia cuenta.' })
   if (user.externalUserId) return res.status(409).json({ message: 'Este docente viene de turnos: desactívalo o elimínalo en turnos.' })
 
-  // Si es docente con grupos activos, bloquear
-  if (user.role === 'docente' && db.academicGroups.some((g) => g.companyId === companyId && g.docenteUserId === user.id)) {
+  // Si es docente con grupos activos (principal o secundario), bloquear
+  if (user.role === 'docente' && db.academicGroups.some((g) => g.companyId === companyId && isTeacherOfGroup(g, user.id))) {
     return res.status(409).json({ message: 'No se puede eliminar: el docente tiene grupos asignados.' })
   }
 
+  // Estudiante: sacarlo de sus grupos para que no quede "fantasma" en las listas.
+  // Su historial de asistencia se conserva (registro académico).
+  if (user.role === 'estudiante') {
+    for (const g of db.academicGroups) {
+      if (g.companyId === companyId && g.estudianteUserIds.includes(user.id)) {
+        g.estudianteUserIds = g.estudianteUserIds.filter((id) => id !== user.id)
+        g.updatedAt = new Date().toISOString()
+        await updateAcademicGroup(g)
+      }
+    }
+  }
+  await clearPin(user.id).catch(() => { /* sin PIN */ })
   await deleteUser(user.id, companyId)
   res.status(204).send()
 })

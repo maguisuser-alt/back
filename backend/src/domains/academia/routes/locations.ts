@@ -38,6 +38,19 @@ function extractCoordinatesFromText(rawValue: string) {
   return null
 }
 
+/** Enlace https de Google Maps (google.*, maps.app.goo.gl, goo.gl/maps). */
+export function isGoogleMapsUrl(url: string): boolean {
+  try {
+    const u = new URL(url)
+    if (u.protocol !== 'https:' || u.port) return false
+    const h = u.hostname.toLowerCase()
+    return h === 'maps.app.goo.gl' || h === 'goo.gl'
+      || /^(www\.|maps\.)?google\.[a-z.]{2,6}$/.test(h)
+  } catch {
+    return false
+  }
+}
+
 async function extractCoordinatesFromGoogleMapsUrl(url: string) {
   const normalizedUrl = normalizeGoogleMapsUrl(url)
   const directCoordinates = extractCoordinatesFromText(normalizedUrl)
@@ -46,10 +59,15 @@ async function extractCoordinatesFromGoogleMapsUrl(url: string) {
     return directCoordinates
   }
 
+  // Solo se consultan enlaces de Google Maps: antes el servidor visitaba
+  // cualquier dirección que escribiera el usuario (incluidas internas).
+  if (!isGoogleMapsUrl(normalizedUrl)) return null
+
   try {
     const response = await fetch(normalizedUrl, {
       method: 'GET',
       redirect: 'follow',
+      signal: AbortSignal.timeout(8000),
       headers: {
         'User-Agent': 'Mozilla/5.0',
         Accept: 'text/html,application/xhtml+xml,application/json',
