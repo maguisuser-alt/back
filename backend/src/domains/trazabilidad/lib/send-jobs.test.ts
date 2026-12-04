@@ -41,6 +41,34 @@ test('trabajo con error HTTP queda en error; uno colgado se da por perdido', asy
   assert.equal(lost?.httpStatus, 504)
 })
 
+test('envío en cola: lo toma el servidor con la sesión y el resultado se ve desde el otro', async () => {
+  const db = new Map<string, SendJob>()
+  const persist = {
+    save: async (j: SendJob) => { db.set(j.id, { ...j }) },
+    load: async (id: string) => (db.has(id) ? { ...db.get(id)! } : null),
+    claim: async (keys: string[], claimer: string) => {
+      for (const j of db.values()) {
+        if (j.state === 'queued' && j.relay && keys.includes(j.relay.sessionKey)) { j.state = 'running'; j.claimedBy = claimer; return { ...j } }
+      }
+      return null
+    },
+  }
+  const secondary = createJobStore(persist)
+  const primary = createJobStore(persist)
+  const job = await secondary.createQueued({ owner: 'c1::ana', companyId: 'c1', kind: '/send-operation' }, {
+    path: '/send-operation', body: { trackingCode: 'OP-1' }, session: { user: 'ana' }, sessionKey: 'c1::ana',
+  })
+  assert.equal((await secondary.get(job.id, 'c1::ana'))?.state, 'queued')
+  assert.equal(await primary.claim(['c2::leo'], 'P'), null, 'otra sesión no lo toma')
+  const claimed = await primary.claim(['c1::ana'], 'P')
+  assert.equal(claimed?.id, job.id)
+  assert.equal(await primary.claim(['c1::ana'], 'P'), null, 'no se toma dos veces')
+  await primary.finish(job.id, 200, { photosSent: 5 })
+  const seen = await secondary.get(job.id, 'c1::ana')
+  assert.equal(seen?.state, 'done', 'el secundario ve el resultado desde la base')
+  assert.deepEqual(seen?.result, { photosSent: 5 })
+})
+
 test('si no está en memoria se busca en la persistencia (otro servidor)', async () => {
   const db = new Map<string, SendJob>()
   const persist = { save: async (j: SendJob) => { db.set(j.id, j) }, load: async (id: string) => db.get(id) ?? null }

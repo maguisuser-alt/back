@@ -17,6 +17,7 @@ import { getDb } from '../lib/mongodb.js'
 import {
   startWhatsAppWeb, getStatus, getQrDataUrl, requestPairingCode, sendText, sendImage, sendAlbum, sendImageFromGitHub,
   listGroups, resolveGroupInvite, clearSession, toJid, sendAudio, sendDocument, prefetchImages,
+  getStatusShared, openElsewhere, sessionKeyOf, hasOpenSocket, waitForConnection, openSessionKeys,
 } from '../lib/whatsapp-web.js'
 import { isGitHubConfigured } from '../lib/github-storage.js'
 import { createChatQueue } from '../lib/chat-queue.js'
@@ -40,8 +41,10 @@ const sendJobs = createJobStore({
     const col = getDb().collection(JOBS_COLLECTION)
     if (!jobsIndexReady) {
       jobsIndexReady = true
-      // Se borran solos a las 24 h.
+      // Se borran solos a las 24 h; índices para buscar por id y la cola.
       void col.createIndex({ createdAtDate: 1 }, { expireAfterSeconds: 86_400 }).catch(() => { jobsIndexReady = false })
+      void col.createIndex({ id: 1 }).catch(() => {})
+      void col.createIndex({ state: 1, 'relay.sessionKey': 1 }).catch(() => {})
     }
     await col.updateOne({ id: job.id }, { $set: { ...job, createdAtDate: new Date(job.createdAt) } }, { upsert: true })
   },
@@ -49,32 +52,100 @@ const sendJobs = createJobStore({
     const doc = await getDb().collection(JOBS_COLLECTION).findOne({ id }, { projection: { _id: 0, createdAtDate: 0 } })
     return (doc as unknown as SendJob | null) ?? null
   },
+  async claim(sessionKeys, claimer, nowIso) {
+    const r = await getDb().collection(JOBS_COLLECTION).findOneAndUpdate(
+      { state: 'queued', 'relay.sessionKey': { $in: sessionKeys } },
+      { $set: { state: 'running', claimedBy: claimer, updatedAt: nowIso } },
+      { sort: { createdAt: 1 }, returnDocument: 'after', projection: { _id: 0, createdAtDate: 0 } },
+    )
+    return (r as unknown as SendJob | null) ?? null
+  },
 })
 
 function jobOwner(req: { session?: { user?: string; companyId?: string } }): string {
   return `${req.session?.companyId ?? ''}::${req.session?.user ?? ''}`
 }
 
+/** Ejecuta un envío (la misma ruta) sin cliente conectado y guarda el resultado en el trabajo. */
+function runJobLocally(jobId: string, path: string, body: Record<string, unknown>, base: { realReq?: object; session?: unknown }): void {
+  // Petición "hija" sin `async`, por la misma ruta. Si viene de una petición
+  // real se hereda de ella (como antes); si llegó del otro servidor se arma
+  // con los datos de sesión guardados en el trabajo.
+  let innerReq: Record<string, unknown>
+  if (base.realReq) {
+    innerReq = Object.create(base.realReq) as Record<string, unknown>
+    innerReq.body = body
+  } else {
+    innerReq = Object.assign(Object.create(null), {
+      method: 'POST', url: path, originalUrl: path, path, body, query: {}, params: {}, headers: {}, session: base.session,
+    })
+  }
+  const capture = captureResponse((status, data) => { void sendJobs.finish(jobId, status, data) })
+  try {
+    whatsappWebRouter(innerReq as never, capture as never, (err?: unknown) => {
+      void sendJobs.finish(jobId, err ? 500 : 404, { message: err instanceof Error ? err.message : 'No se pudo completar el envío.' })
+    })
+  } catch (err) {
+    void sendJobs.finish(jobId, 500, { message: err instanceof Error ? err.message : 'No se pudo completar el envío.' })
+  }
+}
+
 whatsappWebRouter.use(async (req, res, next) => {
   if (req.method !== 'POST' || !/^\/send(-|$)/.test(req.path) || req.body?.async !== true) return next()
+  const companyId = String(req.body?.companyId ?? req.session?.companyId ?? '')
+  const userId = reqUserId(req)
+  const { async: _omit, ...body } = req.body as Record<string, unknown>
+  const input = { owner: jobOwner(req), companyId, kind: req.path }
+
+  // La sesión de WhatsApp está abierta en el OTRO servidor: el envío queda en
+  // cola y lo hace ese servidor (antes este se conectaba también y los dos se
+  // cerraban la conexión mutuamente: "Connection Closed").
+  try {
+    const elsewhere = (await isUnified(companyId)) ? null : await openElsewhere(companyId, userId)
+    if (elsewhere) {
+      const job = await sendJobs.createQueued(input, {
+        path: req.path, body, sessionKey: sessionKeyOf(companyId, userId),
+        session: { ...(req.session ?? {}) } as Record<string, unknown>,
+      })
+      res.status(202).json({ jobId: job.id, state: 'queued' })
+      return
+    }
+  } catch { /* se envía desde aquí */ }
+
   let job: SendJob
   try {
-    job = await sendJobs.create({ owner: jobOwner(req), companyId: String(req.body?.companyId ?? req.session?.companyId ?? ''), kind: req.path })
+    job = await sendJobs.create(input)
   } catch {
     return next() // sin trabajo: se atiende de forma normal (síncrona)
   }
   res.status(202).json({ jobId: job.id, state: 'running' })
-
-  // Ejecuta el mismo handler con una petición "hija" (sin `async`) y una
-  // respuesta que guarda el resultado en el trabajo.
-  const { async: _omit, ...body } = req.body as Record<string, unknown>
-  const innerReq = Object.create(req) as typeof req
-  innerReq.body = body
-  const capture = captureResponse((status, data) => { void sendJobs.finish(job.id, status, data) })
-  whatsappWebRouter(innerReq, capture as unknown as typeof res, (err?: unknown) => {
-    void sendJobs.finish(job.id, 500, { message: err instanceof Error ? err.message : 'No se pudo completar el envío.' })
-  })
+  runJobLocally(job.id, req.path, body, { realReq: req })
 })
+
+/**
+ * Toma los envíos en cola de las sesiones que ESTE servidor tiene abiertas
+ * (llegaron al otro servidor). Revisa cada 2 s.
+ */
+const RELAY_CLAIMER = `${process.env.RENDER_EXTERNAL_URL ?? 'local'}#${process.pid}`
+let relayBusy = false
+setInterval(() => {
+  if (relayBusy) return
+  const keys = openSessionKeys().filter((k) => hasOpenSocket(k))
+  if (!keys.length) return
+  relayBusy = true
+  void (async () => {
+    try {
+      for (let n = 0; n < 5; n++) {
+        const job = await sendJobs.claim(keys, RELAY_CLAIMER)
+        if (!job?.relay) break
+        console.log(`[whatsapp-web] Envío ${job.id} recibido del otro servidor (${job.relay.path}).`)
+        runJobLocally(job.id, job.relay.path, job.relay.body, { session: job.relay.session })
+      }
+    } finally {
+      relayBusy = false
+    }
+  })()
+}, 2000).unref?.()
 
 /** GET /api/whatsapp-web/jobs/:id → { state: running|done|error, httpStatus?, result? } */
 whatsappWebRouter.get('/jobs/:id', async (req, res) => {
@@ -233,7 +304,7 @@ async function uSendImage(to: string, imageUrl: string, caption?: string, compan
   return sendImage(to, imageUrl, caption, companyId, userId)
 }
 
-async function uSendAlbum(to: string, urls: string[], caption?: string, companyId?: string, userId?: string): Promise<{ id: string | null; count: number }> {
+async function uSendAlbum(to: string, urls: string[], caption?: string, companyId?: string, userId?: string): Promise<{ id: string | null; count: number; failed?: number[] }> {
   if (await isUnified(companyId)) {
     const r = await forwardToTurnos('/send-album', 'POST', {
       to,
@@ -291,7 +362,9 @@ whatsappWebRouter.get('/status', async (req, res) => {
     const r = await forwardToTurnos('/status', 'GET', undefined, companyId ? { companyId, userId } : undefined)
     return res.status(r.status).json(r.data)
   }
-  res.json(getStatus(companyId, userId))
+  // Considera el otro servidor: si la sesión está abierta allá, aquí también
+  // se informa "conectado" (los envíos se le pasan a él).
+  try { res.json(await getStatusShared(companyId, userId)) } catch { res.json(getStatus(companyId, userId)) }
 })
 
 /** Inicia la conexión (si no está activa) y devuelve el estado. */
@@ -303,8 +376,10 @@ whatsappWebRouter.post('/start', async (req, res) => {
     return res.status(r.status).json(r.data)
   }
   try {
-    await startWhatsAppWeb(companyId, userId)
-    res.json(getStatus(companyId, userId))
+    // Si la sesión ya está abierta en el otro servidor no se conecta aquí
+    // (dos conexiones a la vez se cierran entre sí).
+    if (!(await openElsewhere(companyId, userId).catch(() => null))) await startWhatsAppWeb(companyId, userId)
+    res.json(await getStatusShared(companyId, userId).catch(() => getStatus(companyId, userId)))
   } catch (err) {
     res.status(502).json({ message: err instanceof Error ? err.message : 'No se pudo iniciar WhatsApp Web.' })
   }
@@ -609,20 +684,49 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
       comment: it.comment,
     })))
 
-    // Lo que no salió se reintenta UNA vez al final (la conexión suele volver
-    // en segundos). Solo envíos que fallaron completos, para no duplicar fotos.
-    const retryLater: Array<{ label: string; urls: string[]; caption?: string }> = []
-    const missingBy = new Map<string, number>()
-    const addMissing = (label: string, n: number) => { if (n > 0) missingBy.set(label, (missingBy.get(label) ?? 0) + n) }
+    // Qué fotos NO salieron, con su posición en el registro: se reintentan al
+    // final (cuando la conexión vuelve) y lo que siga faltando se informa para
+    // poder reenviar SOLO eso desde la app, sin duplicar lo que ya llegó.
+    type Pending = { label: string; kind: 'general' | 'product'; productCode?: string; urls: string[]; idx: number[]; caption?: string; fullFail: boolean }
+    const pending: Pending[] = []
+    let unknownMissing = 0 // modo vinculado con turnos: se sabe cuántas, no cuáles
+    const unknownBy = new Map<string, number>()
 
-    /** Envía fotos (1 = imagen, 2+ = álbum). Devuelve cuántas salieron. */
-    const sendPhotos = async (urls: string[], caption: string | undefined): Promise<number> => {
+    /** Envía fotos (1 = imagen, 2+ = álbum). `failed` = posiciones dentro de `urls`. */
+    const sendPhotos = async (urls: string[], caption: string | undefined): Promise<{ got: number; failed: number[]; known: boolean }> => {
       if (urls.length === 1) {
-        await withRetry(() => uSendImage(to, urls[0], caption, companyId, userId), 2)
-        return 1
+        try {
+          await withRetry(() => uSendImage(to, urls[0], caption, companyId, userId), 2)
+          return { got: 1, failed: [], known: true }
+        } catch (err) {
+          noteFailure('No se pudo enviar una foto del registro', err)
+          return { got: 0, failed: [0], known: true }
+        }
       }
-      const r = await uSendAlbum(to, urls, caption, companyId, userId)
-      return r.count
+      try {
+        const r = await uSendAlbum(to, urls, caption, companyId, userId)
+        if (Array.isArray(r.failed)) return { got: r.count, failed: r.failed, known: true }
+        return { got: r.count, failed: [], known: r.count >= urls.length }
+      } catch (err) {
+        noteFailure('No se pudo enviar un grupo de fotos del registro', err)
+        const f = (err as { failed?: number[] }).failed
+        return { got: 0, failed: Array.isArray(f) ? f : urls.map((_, i) => i), known: true }
+      }
+    }
+
+    /** Registra lo que faltó de un envío. */
+    const track = (base: Omit<Pending, 'urls' | 'idx' | 'fullFail'>, urls: string[], idx: number[], r: { got: number; failed: number[]; known: boolean }) => {
+      sent += r.got
+      photosSent += r.got
+      if (!r.known) {
+        const n = urls.length - r.got
+        unknownMissing += n
+        unknownBy.set(base.label, (unknownBy.get(base.label) ?? 0) + n)
+        return
+      }
+      if (r.failed.length) {
+        pending.push({ ...base, urls: r.failed.map((i) => urls[i]), idx: r.failed.map((i) => idx[i]), fullFail: r.got === 0 })
+      }
     }
 
     for (const seg of segments) {
@@ -630,7 +734,7 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
         const item = generalItems[seg.index]
         const hora = item.timestamp ? fmt(item.timestamp) : ''
         const txt = hora ? `📝 ${item.comment}\n🕒 ${hora}` : `📝 ${item.comment}`
-        try { await uSendText(to, txt, companyId, userId); sent++ } catch (err) { noteFailure('No se pudo enviar una nota del registro', err) }
+        try { await withRetry(() => uSendText(to, txt, companyId, userId), 2); sent++ } catch (err) { noteFailure('No se pudo enviar una nota del registro', err) }
       } else if (seg.kind === 'audio') {
         const item = generalItems[seg.index]
         try { await uSendAudio(to, item.driveUrl as string, companyId, item.mimeType, userId); sent++ } catch (err) { noteFailure('No se pudo enviar un audio del registro', err) }
@@ -643,14 +747,8 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
       } else if (seg.kind === 'photos') {
         const urls = seg.indices.map((ix) => generalItems[ix].driveUrl as string)
         photosTotal += urls.length
-        let got = 0
-        try { got = await sendPhotos(urls, seg.caption) } catch (err) {
-          noteFailure('No se pudieron enviar fotos generales del registro', err)
-        }
-        sent += got
-        photosSent += got
-        if (got === 0) retryLater.push({ label: 'Fotos generales', urls, caption: seg.caption })
-        else addMissing('Fotos generales', urls.length - got)
+        const r = await sendPhotos(urls, seg.caption)
+        track({ label: 'Fotos generales', kind: 'general', caption: seg.caption }, urls, seg.indices, r)
       }
       await delay(PAUSE)
     }
@@ -660,9 +758,9 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
     const products = prodList
     for (let pi = 0; pi < products.length; pi++) {
       const prod = products[pi]
-      // Dedupe por URL dentro del envío del producto.
+      // Dedupe por URL dentro del envío del producto (se guarda la posición original).
       const seenProdUrls = new Set<string>()
-      const sendable = (prod.photos ?? []).filter((p) => {
+      const items = (prod.photos ?? []).map((p, i) => ({ p, i })).filter(({ p }) => {
         if (!isSendable(p)) return false
         const u = p.driveUrl as string
         if (seenProdUrls.has(u)) return false
@@ -672,10 +770,10 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
       const caption = productCaption({
         code: prod.productCode,
         desc: prod.labelData?.descripcion,
-        notes: sendable.map((p) => p.comment ?? ''),
+        notes: items.map(({ p }) => p.comment ?? ''),
       }, pi, products.length)
 
-      if (sendable.length === 0) {
+      if (items.length === 0) {
         try {
           await withRetry(() => uSendText(to, `${caption}\n(sin fotos)`, companyId, userId))
           sent++
@@ -686,44 +784,49 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
         continue
       }
 
-      const urls = sendable.map((p) => p.driveUrl as string)
+      const urls = items.map(({ p }) => p.driveUrl as string)
       photosTotal += urls.length
-      let got = 0
-      try {
-        const r = await uSendAlbum(to, urls, caption, companyId, userId)
-        got = r.count
-      } catch (err) {
-        noteFailure(`No se pudo enviar el producto ${prod.productCode}`, err)
-      }
-      sent += got
-      photosSent += got
-      if (got === 0) retryLater.push({ label: `Producto ${prod.productCode}`, urls, caption })
-      else addMissing(`Producto ${prod.productCode}`, urls.length - got)
+      const r = await sendPhotos(urls, caption)
+      track({ label: `Producto ${prod.productCode}`, kind: 'product', productCode: prod.productCode, caption }, urls, items.map(({ i }) => i), r)
       await delay(PAUSE)
     }
 
-    // 4. Segunda oportunidad para lo que falló completo.
-    if (retryLater.length) {
-      await delay(1000)
-      for (const r of retryLater) {
-        let got = 0
-        try { got = await sendPhotos(r.urls, r.caption) } catch (err) {
-          console.warn(`[whatsapp-web] Reintento final falló (${r.label}):`, err instanceof Error ? err.message : err)
+    // 4. Segunda oportunidad para TODO lo que faltó (también los álbumes que
+    //    salieron a medias), cuando la conexión haya vuelto. Solo se reenvían
+    //    las fotos que no llegaron: no se duplica nada.
+    const missingItems: Array<{ label: string; kind: 'general' | 'product'; productCode?: string; photoIndices: number[] }> = []
+    if (pending.length) {
+      if (!(await isUnified(companyId))) await waitForConnection(companyId, userId, 45_000)
+      await delay(1500)
+      for (const p of pending) {
+        // Álbum que no salió: con su texto completo. Fotos sueltas que faltaron:
+        // con un texto corto para saber a qué pertenecen.
+        const cap = p.fullFail ? p.caption : `${p.kind === 'product' ? `📦 *${p.productCode}*` : '🖼️ Fotos generales'} · fotos que faltaban`
+        const r = await sendPhotos(p.urls, cap)
+        sent += r.got
+        photosSent += r.got
+        const still = r.known ? r.failed : []
+        if (!r.known) {
+          unknownMissing += p.urls.length - r.got
+          unknownBy.set(p.label, (unknownBy.get(p.label) ?? 0) + p.urls.length - r.got)
         }
-        sent += got
-        photosSent += got
-        // Sin ninguna foto: al menos los datos del producto no se pierden.
-        if (got === 0 && r.caption) {
-          try { await uSendText(to, r.caption, companyId, userId); sent++ } catch { /* ya informado */ }
+        if (r.got === 0 && p.fullFail && p.caption) {
+          // Sin ninguna foto: al menos los datos del producto no se pierden.
+          try { await uSendText(to, p.caption, companyId, userId); sent++ } catch { /* ya informado */ }
         }
-        addMissing(r.label, r.urls.length - got)
+        if (still.length) {
+          missingItems.push({ label: p.label, kind: p.kind, productCode: p.productCode, photoIndices: still.map((i) => p.idx[i]) })
+        }
         await delay(PAUSE)
       }
     }
-    for (const [label, missing] of missingBy) shortfalls.push({ label, missing })
+    for (const m of missingItems) shortfalls.push({ label: m.label, missing: m.photoIndices.length })
+    for (const [label, n] of unknownBy) if (n > 0) shortfalls.push({ label, missing: n })
+    void unknownMissing
 
     if (sent === 0 && failedParts > 0) {
-      throw new Error('No se pudo completar el envío del registro por WhatsApp.')
+      // Falló todo: igual se informa qué fotos reenviar ("Reenviar faltantes").
+      throw Object.assign(new Error('No se pudo completar el envío del registro por WhatsApp.'), { missing: missingItems, photosSent, photosTotal })
     }
 
     // Sin mensaje de "Fin del registro" en el chat: el resultado (y lo que
@@ -742,13 +845,18 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
           photosSent,
           photosTotal,
           shortfalls,
+          missing: missingItems,
         }
       : { message: `Registro enviado completo: ${photosSent} foto(s).`, to, sent, partial: false, failedParts: 0, photosSent, photosTotal }
     })
     res.json({ ...result, ...(deduped ? { deduped: true } : {}) })
   } catch (err) {
-    console.error('[whatsapp-web] Error al enviar operación:', err)
-    res.status(502).json({ message: err instanceof Error ? err.message : 'No se pudo enviar el registro.' })
+    console.error('[whatsapp-web] Error al enviar operación:', err instanceof Error ? err.message : err)
+    const extra = err as { missing?: unknown; photosSent?: number; photosTotal?: number }
+    res.status(502).json({
+      message: err instanceof Error ? err.message : 'No se pudo enviar el registro.',
+      ...(Array.isArray(extra?.missing) ? { missing: extra.missing, photosSent: extra.photosSent, photosTotal: extra.photosTotal } : {}),
+    })
   }
 })
 
@@ -785,31 +893,61 @@ whatsappWebRouter.post('/send-product', async (req, res) => {
     const prod = products.find((p) => p.productCode === productCode)
     if (!prod) { res.status(404).json({ message: `Producto "${productCode}" no encontrado.` }); return }
 
-    // Dedupe por URL dentro del envío: evita reenviar la misma imagen dos veces
-    // si por datos heredados hubiera fotos con el mismo driveUrl.
+    // `photoIndices` (opcional): reenviar SOLO esas fotos (las que faltaron).
+    const only = Array.isArray(req.body?.photoIndices)
+      ? new Set((req.body.photoIndices as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n >= 0))
+      : null
+    // Dedupe por URL dentro del envío (se guarda la posición original de cada foto).
     const seenUrls = new Set<string>()
-    const sendable = (prod.photos ?? []).filter((p) => {
+    const items = (prod.photos ?? []).map((p, i) => ({ p, i })).filter(({ p, i }) => {
+      if (only && !only.has(i)) return false
       if (!isSendable(p)) return false
       const u = p.driveUrl as string
       if (seenUrls.has(u)) return false
       seenUrls.add(u)
       return true
     })
-    if (sendable.length === 0) { res.status(400).json({ message: 'El producto no tiene fotos subidas para enviar.' }); return }
+    if (items.length === 0) { res.status(400).json({ message: only ? 'Esas fotos ya no están disponibles para enviar.' : 'El producto no tiene fotos subidas para enviar.' }); return }
 
     const desc = prod.labelData?.descripcion ? `\n${prod.labelData.descripcion}` : ''
-    const obsList = [...new Set(sendable.map((p) => (p.comment ?? '').trim()).filter(Boolean))]
+    const obsList = [...new Set(items.map(({ p }) => (p.comment ?? '').trim()).filter(Boolean))]
     const obs = obsList.length ? `\n📝 ${obsList.join(' · ')}` : ''
     // Línea 1: código en negrita. Línea 2: descripción (con Cliente/Placa de la
-    // DATA). Línea 3 (si hay): observaciones.
-    const caption = `*${prod.productCode}*${desc}${obs}`
+    // DATA). Línea 3 (si hay): observaciones. Al reenviar faltantes, un texto corto.
+    const caption = only
+      ? `📦 *${prod.productCode}* · fotos que faltaban (${items.length})`
+      : `*${prod.productCode}*${desc}${obs}`
+    const label = `Producto ${prod.productCode}`
+    const urls = items.map(({ p }) => p.driveUrl as string)
 
-    // Un producto (registro + destino) se envía UNA sola vez por ventana corta.
-    const { data: result, deduped } = await sendOnce(`prod|${trackingCode}|${to}|${productCode}`, async () => {
-      const r = await uSendAlbum(to, sendable.map((p) => p.driveUrl as string), caption, companyId, userId)
-      return { message: `Producto ${productCode} enviado (${r.count} foto(s)).`, to, sent: r.count }
-    })
-    res.json({ ...result, ...(deduped ? { deduped: true } : {}) })
+    // Un producto (registro + destino + fotos) se envía UNA sola vez por ventana corta.
+    const sendKey = `prod|${trackingCode}|${to}|${productCode}|${only ? items.map(({ i }) => i).join(',') : 'all'}`
+    try {
+      const { data: result, deduped } = await sendOnce(sendKey, async () => {
+        const r = await uSendAlbum(to, urls, caption, companyId, userId)
+        const failed = Array.isArray(r.failed) ? r.failed : []
+        const missing = failed.length ? [{ label, kind: 'product' as const, productCode: prod.productCode, photoIndices: failed.map((k) => items[k].i) }] : []
+        return {
+          message: failed.length
+            ? `Producto ${productCode}: ${r.count} de ${urls.length} foto(s).`
+            : `Producto ${productCode} enviado (${r.count} foto(s)).`,
+          to, sent: r.count, photosSent: r.count, photosTotal: urls.length,
+          partial: failed.length > 0 || r.count < urls.length,
+          shortfalls: failed.length ? [{ label, missing: failed.length }] : [],
+          missing,
+        }
+      })
+      res.json({ ...result, ...(deduped ? { deduped: true } : {}) })
+    } catch (err) {
+      // Ninguna foto salió: se informa cuáles reenviar.
+      const f = (err as { failed?: number[] }).failed
+      const idx = (Array.isArray(f) ? f : urls.map((_, k) => k)).map((k) => items[k]?.i).filter((n): n is number => n !== undefined)
+      res.status(502).json({
+        message: err instanceof Error ? err.message : 'No se pudo enviar el producto.',
+        photosSent: 0, photosTotal: urls.length,
+        missing: [{ label, kind: 'product', productCode: prod.productCode, photoIndices: idx }],
+      })
+    }
   } catch (err) {
     console.error('[whatsapp-web] Error al enviar producto:', err)
     res.status(502).json({ message: err instanceof Error ? err.message : 'No se pudo enviar el producto.' })
@@ -862,13 +1000,32 @@ whatsappWebRouter.post('/send-photo-group', async (req, res) => {
     // NO se usa stepName ("Registro fotográfico") como texto del mensaje.
     const withComment = sendable.find((p) => (p.comment ?? '').trim())
     const captionText = (withComment?.comment ?? '').trim() || undefined
+    // Posición de cada foto enviada en el registro (para reenviar las que falten).
+    const sendIdx = sendable.map((p) => photos.indexOf(p))
+    const urls = sendable.map((p) => p.driveUrl as string)
     // Clave estable: mismo registro + destino + conjunto exacto de fotos.
-    const groupKey = [...sendable.map((p) => p.driveUrl as string)].join('|')
-    const { data: result, deduped } = await sendOnce(`grp|${trackingCode}|${to}|${groupKey}`, async () => {
-      const r = await uSendAlbum(to, sendable.map((p) => p.driveUrl as string), captionText, companyId, userId)
-      return { message: `Álbum enviado (${r.count} foto(s)).`, to, sent: r.count }
-    })
-    res.json({ ...result, ...(deduped ? { deduped: true } : {}) })
+    const groupKey = [...urls].join('|')
+    try {
+      const { data: result, deduped } = await sendOnce(`grp|${trackingCode}|${to}|${groupKey}`, async () => {
+        const r = await uSendAlbum(to, urls, captionText, companyId, userId)
+        const failed = Array.isArray(r.failed) ? r.failed : []
+        return {
+          message: failed.length ? `Álbum: ${r.count} de ${urls.length} foto(s).` : `Álbum enviado (${r.count} foto(s)).`,
+          to, sent: r.count, photosSent: r.count, photosTotal: urls.length,
+          partial: failed.length > 0 || r.count < urls.length,
+          shortfalls: failed.length ? [{ label: 'Fotos generales', missing: failed.length }] : [],
+          missing: failed.length ? [{ label: 'Fotos generales', kind: 'general' as const, photoIndices: failed.map((k) => sendIdx[k]) }] : [],
+        }
+      })
+      res.json({ ...result, ...(deduped ? { deduped: true } : {}) })
+    } catch (err) {
+      const f = (err as { failed?: number[] }).failed
+      res.status(502).json({
+        message: err instanceof Error ? err.message : 'No se pudo enviar el álbum.',
+        photosSent: 0, photosTotal: urls.length,
+        missing: [{ label: 'Fotos generales', kind: 'general', photoIndices: (Array.isArray(f) ? f : urls.map((_, k) => k)).map((k) => sendIdx[k]) }],
+      })
+    }
   } catch (err) {
     console.error('[whatsapp-web] Error al enviar álbum:', err)
     res.status(502).json({ message: err instanceof Error ? err.message : 'No se pudo enviar el álbum.' })

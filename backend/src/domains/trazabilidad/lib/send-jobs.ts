@@ -10,10 +10,21 @@
  * Los trabajos viven en memoria y, si hay base de datos, también en Mongo (los
  * dos servidores de Render comparten la base: si una consulta cae en el otro
  * servidor, igual encuentra el resultado).
+ *
+ * Trabajos "queued": el envío llegó al servidor que NO tiene la sesión de
+ * WhatsApp; queda en cola y lo toma el servidor que sí la tiene (`claim`).
  */
 import { randomBytes } from 'node:crypto'
 
-export type JobState = 'running' | 'done' | 'error'
+export type JobState = 'queued' | 'running' | 'done' | 'error'
+
+export interface RelayPayload {
+  path: string
+  body: Record<string, unknown>
+  session: Record<string, unknown>
+  /** Sesión de WhatsApp (companyId::userId) que debe ejecutar el envío. */
+  sessionKey: string
+}
 
 export interface SendJob {
   id: string
@@ -23,6 +34,8 @@ export interface SendJob {
   state: JobState
   httpStatus?: number
   result?: unknown
+  relay?: RelayPayload
+  claimedBy?: string
   createdAt: string
   updatedAt: string
 }
@@ -31,11 +44,15 @@ export interface SendJob {
 export interface JobPersistence {
   save(job: SendJob): Promise<void>
   load(id: string): Promise<SendJob | null>
+  /** Toma un trabajo en cola de alguna de esas sesiones (atómico). */
+  claim?(sessionKeys: string[], claimer: string, nowIso: string): Promise<SendJob | null>
 }
 
 const MEMORY_TTL_MS = 2 * 60 * 60 * 1000
 /** Un trabajo que sigue "running" pasado este tiempo se da por perdido (p. ej. reinicio del servidor). */
 export const LOST_AFTER_MS = 30 * 60 * 1000
+/** Un trabajo en cola que nadie tomó en este tiempo se da por fallido. */
+export const QUEUE_TIMEOUT_MS = 3 * 60 * 1000
 
 export function createJobStore(persist?: JobPersistence, now: () => number = Date.now) {
   const mem = new Map<string, SendJob>()
@@ -47,22 +64,44 @@ export function createJobStore(persist?: JobPersistence, now: () => number = Dat
     mem.set(job.id, job)
     if (persist) { try { await persist.save(job) } catch { /* memoria basta */ } }
   }
+  const newJob = (input: { owner: string; companyId: string; kind: string }, state: JobState, relay?: RelayPayload): SendJob => {
+    const iso = new Date(now()).toISOString()
+    return { id: randomBytes(12).toString('hex'), ...input, state, ...(relay ? { relay } : {}), createdAt: iso, updatedAt: iso }
+  }
   return {
     async create(input: { owner: string; companyId: string; kind: string }): Promise<SendJob> {
       prune()
-      const iso = new Date(now()).toISOString()
-      const job: SendJob = { id: randomBytes(12).toString('hex'), ...input, state: 'running', createdAt: iso, updatedAt: iso }
+      const job = newJob(input, 'running')
       await save(job)
       return job
     },
+    /** Trabajo para el otro servidor (requiere persistencia). */
+    async createQueued(input: { owner: string; companyId: string; kind: string }, relay: RelayPayload): Promise<SendJob> {
+      prune()
+      const job = newJob(input, 'queued', relay)
+      mem.set(job.id, job)
+      if (!persist) throw new Error('Sin base de datos para pasar el envío al otro servidor.')
+      await persist.save(job)
+      return job
+    },
+    async claim(sessionKeys: string[], claimer: string): Promise<SendJob | null> {
+      if (!persist?.claim || sessionKeys.length === 0) return null
+      try {
+        const job = await persist.claim(sessionKeys, claimer, new Date(now()).toISOString())
+        if (job) mem.set(job.id, job)
+        return job
+      } catch { return null }
+    },
     async finish(id: string, httpStatus: number, result: unknown): Promise<void> {
-      const job = mem.get(id)
-      if (!job || job.state !== 'running') return
+      let job = mem.get(id) ?? null
+      if (!job && persist) { try { job = await persist.load(id) } catch { job = null } }
+      if (!job || job.state === 'done' || job.state === 'error') return
       const done: SendJob = {
         ...job,
         state: httpStatus >= 200 && httpStatus < 300 ? 'done' : 'error',
         httpStatus,
         result,
+        relay: undefined,
         updatedAt: new Date(now()).toISOString(),
       }
       await save(done)
@@ -70,9 +109,16 @@ export function createJobStore(persist?: JobPersistence, now: () => number = Dat
     /** Trabajo del dueño indicado (null si no existe o es de otra persona). */
     async get(id: string, owner: string): Promise<SendJob | null> {
       let job = mem.get(id) ?? null
-      if (!job && persist) { try { job = await persist.load(id) } catch { job = null } }
+      // Sin terminar aquí: puede haberlo terminado el otro servidor.
+      if ((!job || job.state === 'queued' || job.state === 'running') && persist) {
+        try { job = (await persist.load(id)) ?? job } catch { /* lo de memoria */ }
+      }
       if (!job || job.owner !== owner) return null
-      if (job.state === 'running' && now() - Date.parse(job.createdAt) > LOST_AFTER_MS) {
+      const age = now() - Date.parse(job.createdAt)
+      if (job.state === 'queued' && age > QUEUE_TIMEOUT_MS) {
+        return { ...job, state: 'error', httpStatus: 503, result: { message: 'El servidor de WhatsApp no tomó el envío. Intenta de nuevo.' } }
+      }
+      if (job.state === 'running' && age > LOST_AFTER_MS) {
         return { ...job, state: 'error', httpStatus: 504, result: { message: 'El envío no terminó (el servidor se reinició). Revisa el chat y reenvía lo que falte.' } }
       }
       return job
