@@ -455,15 +455,15 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
     const { data: result, deduped } = await sendOnce(sendKey, async () => {
 
     const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
-    // Pausa entre mensajes (anti-spam). Antes 800 ms; las fotos ya están
-    // descargadas de antemano y las sueltas van juntas en álbum, así que hay
-    // muchos menos mensajes y basta una pausa corta.
-    const PAUSE = 450
+    // Pausa entre mensajes (anti-spam). Las fotos ya están descargadas de
+    // antemano y las sueltas van juntas en álbum, así que hay muchos menos
+    // mensajes y basta una pausa corta para no saturar el socket.
+    const PAUSE = 250
     /** Reintenta un envío importante (encabezado, datos) si la conexión parpadea. */
-    const withRetry = async <T,>(run: () => Promise<T>, tries = 3): Promise<T> => {
+    const withRetry = async <T,>(run: () => Promise<T>, tries = 2): Promise<T> => {
       let last: unknown
       for (let a = 0; a < tries; a++) {
-        try { return await run() } catch (err) { last = err; if (a < tries - 1) await delay(3000 * (a + 1)) }
+        try { return await run() } catch (err) { last = err; if (a < tries - 1) await delay(1000 * (a + 1)) }
       }
       throw last
     }
@@ -649,7 +649,7 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
 
     // 4. Segunda oportunidad para lo que falló completo.
     if (retryLater.length) {
-      await delay(2500)
+      await delay(1000)
       for (const r of retryLater) {
         let got = 0
         try { got = await sendPhotos(r.urls, r.caption) } catch (err) {

@@ -291,12 +291,12 @@ async function sendNativeAlbum(
   }
   for (let i = 0; i < buffers.length; i++) {
     if (!(await sendOne(i))) failed.push(i)
-    if (i < buffers.length - 1) await new Promise((resolve) => setTimeout(resolve, 200))
+    if (i < buffers.length - 1) await new Promise((resolve) => setTimeout(resolve, 120))
   }
   // Segunda pasada para las que fallaron (señal o socket saturado un instante).
   if (failed.length) {
-    await new Promise((resolve) => setTimeout(resolve, 2000))
-    for (const i of failed) { await sendOne(i); await new Promise((resolve) => setTimeout(resolve, 300)) }
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    for (const i of failed) { await sendOne(i); await new Promise((resolve) => setTimeout(resolve, 200)) }
   }
   if (count === 0) throw new Error('No se pudo enviar ninguna foto del álbum. Revisa la conexión de WhatsApp.')
   // Ninguna foto llevó el texto: se manda aparte para no perder los datos.
@@ -385,13 +385,13 @@ export async function sendAlbum(
     // Pausa breve entre imágenes: suficiente para que WhatsApp las agrupe sin
     // saturar la conexión.
     if (i < buffers.length - 1) {
-      const delay = buffers.length > 5 ? 400 : 600
+      const delay = buffers.length > 5 ? 250 : 350
       await new Promise((resolve) => setTimeout(resolve, delay))
     }
   }
   // Segunda pasada para las que fallaron.
   if (retryLater.length) {
-    await new Promise((resolve) => setTimeout(resolve, 2000))
+    await new Promise((resolve) => setTimeout(resolve, 1000))
     for (const i of retryLater) {
       try {
         const res = await manager.sendContent<{ key: { id: string } }>(companyId, userId, to, { image: buffers[i] })
@@ -400,7 +400,7 @@ export async function sendAlbum(
       } catch (err) {
         console.error(`[whatsapp:trazabilidad] Reintento fallido de la imagen ${i} del grupo:`, err)
       }
-      await new Promise((resolve) => setTimeout(resolve, 400))
+      await new Promise((resolve) => setTimeout(resolve, 250))
     }
   }
   // Si no se pudo enviar NINGUNA imagen (p. ej. conexión caída a mitad), es un
@@ -408,7 +408,7 @@ export async function sendAlbum(
   if (count === 0) throw new Error('No se pudo enviar ninguna foto del grupo. Revisa la conexión de WhatsApp.')
   // Texto inmediatamente después del grupo de fotos.
   if (caption) {
-    await new Promise((resolve) => setTimeout(resolve, 400))
+    await new Promise((resolve) => setTimeout(resolve, 250))
     try {
       await manager.sendContent(companyId, userId, to, { text: caption })
     } catch (err) {
