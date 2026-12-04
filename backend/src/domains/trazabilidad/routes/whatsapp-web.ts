@@ -23,10 +23,65 @@ import { createChatQueue } from '../lib/chat-queue.js'
 import { shouldForwardToTurnos } from '../lib/turnos-link.js'
 import { routeLine, totalsLine, type SummaryOp } from '../lib/operation-summary.js'
 import { buildHeader, groupGeneralItems, productCaption, typeLabel, type Shortfall } from '../lib/wa-message.js'
+import { captureResponse, createJobStore, type SendJob } from '../lib/send-jobs.js'
 
 export const whatsappWebRouter = Router()
 
 const COLLECTION = 'whatsapp_messages'
+
+// ── Envíos como trabajos en segundo plano (ver lib/send-jobs.ts) ───────────
+// Con `async: true` en el body, cualquier POST /send* responde 202 con un
+// jobId al instante; el envío sigue en el servidor aunque el teléfono pierda
+// la señal, y el estado se consulta en GET /jobs/:id.
+const JOBS_COLLECTION = 'whatsapp_send_jobs'
+let jobsIndexReady = false
+const sendJobs = createJobStore({
+  async save(job) {
+    const col = getDb().collection(JOBS_COLLECTION)
+    if (!jobsIndexReady) {
+      jobsIndexReady = true
+      // Se borran solos a las 24 h.
+      void col.createIndex({ createdAtDate: 1 }, { expireAfterSeconds: 86_400 }).catch(() => { jobsIndexReady = false })
+    }
+    await col.updateOne({ id: job.id }, { $set: { ...job, createdAtDate: new Date(job.createdAt) } }, { upsert: true })
+  },
+  async load(id) {
+    const doc = await getDb().collection(JOBS_COLLECTION).findOne({ id }, { projection: { _id: 0, createdAtDate: 0 } })
+    return (doc as unknown as SendJob | null) ?? null
+  },
+})
+
+function jobOwner(req: { session?: { user?: string; companyId?: string } }): string {
+  return `${req.session?.companyId ?? ''}::${req.session?.user ?? ''}`
+}
+
+whatsappWebRouter.use(async (req, res, next) => {
+  if (req.method !== 'POST' || !/^\/send(-|$)/.test(req.path) || req.body?.async !== true) return next()
+  let job: SendJob
+  try {
+    job = await sendJobs.create({ owner: jobOwner(req), companyId: String(req.body?.companyId ?? req.session?.companyId ?? ''), kind: req.path })
+  } catch {
+    return next() // sin trabajo: se atiende de forma normal (síncrona)
+  }
+  res.status(202).json({ jobId: job.id, state: 'running' })
+
+  // Ejecuta el mismo handler con una petición "hija" (sin `async`) y una
+  // respuesta que guarda el resultado en el trabajo.
+  const { async: _omit, ...body } = req.body as Record<string, unknown>
+  const innerReq = Object.create(req) as typeof req
+  innerReq.body = body
+  const capture = captureResponse((status, data) => { void sendJobs.finish(job.id, status, data) })
+  whatsappWebRouter(innerReq, capture as unknown as typeof res, (err?: unknown) => {
+    void sendJobs.finish(job.id, 500, { message: err instanceof Error ? err.message : 'No se pudo completar el envío.' })
+  })
+})
+
+/** GET /api/whatsapp-web/jobs/:id → { state: running|done|error, httpStatus?, result? } */
+whatsappWebRouter.get('/jobs/:id', async (req, res) => {
+  const job = await sendJobs.get(String(req.params.id), jobOwner(req))
+  if (!job) { res.status(404).json({ message: 'Envío no encontrado.' }); return }
+  res.json({ jobId: job.id, state: job.state, httpStatus: job.httpStatus, result: job.result })
+})
 
 /**
  * Guarda anti-duplicados de envíos por WhatsApp.
