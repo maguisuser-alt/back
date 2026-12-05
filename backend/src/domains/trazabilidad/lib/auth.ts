@@ -35,6 +35,12 @@ export interface SessionIdentity {
   companyId: string
   user: string
   role: string
+  /**
+   * true si la identidad salió de un JWT de turnos verificado por el servidor
+   * (POST /auth/exchange). Las sesiones legacy (/auth/session) la traen del
+   * cliente y quedan en false/undefined.
+   */
+  verified?: boolean
 }
 
 interface SessionRecord extends SessionIdentity {
@@ -62,6 +68,8 @@ interface TokenPayload {
   user: string
   role: string
   iat: number
+  /** 1 = identidad verificada (canje de JWT de turnos). Viaja firmada para sobrevivir a reinicios. */
+  v?: 1
 }
 
 function base64url(input: string): string {
@@ -81,6 +89,7 @@ export function createSession(identity: SessionIdentity): { token: string; sessi
     companyId: identity.companyId,
     user: identity.user,
     role: identity.role,
+    verified: identity.verified === true,
     createdAt: now,
     lastActivity: now,
   }
@@ -92,6 +101,7 @@ export function createSession(identity: SessionIdentity): { token: string; sessi
     user: identity.user,
     role: identity.role,
     iat: now,
+    ...(identity.verified ? { v: 1 as const } : {}),
   }
   const body = base64url(JSON.stringify(payload))
   const token = `${body}.${sign(body)}`
@@ -148,6 +158,7 @@ export function verifyToken(token: string | undefined): VerifyResult {
       companyId: payload.companyId,
       user: payload.user,
       role: payload.role,
+      verified: payload.v === 1,
       createdAt: typeof payload.iat === 'number' ? payload.iat : now,
       lastActivity: now,
     }

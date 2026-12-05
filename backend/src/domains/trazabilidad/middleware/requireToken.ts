@@ -8,7 +8,7 @@
  */
 import type { NextFunction, Request, Response } from 'express'
 import { verifyToken, type SessionIdentity } from '../lib/auth.js'
-import { verifyToken as verifyAcademiaToken } from '../../academia/lib/auth.js'
+import { verifyJwt } from '../../../core/jwt.js'
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -36,17 +36,19 @@ export function requireToken(req: Request, res: Response, next: NextFunction): v
 
   if (result.ok) {
     const s = result.session!
-    req.session = { sessionId: s.sessionId, companyId: s.companyId, user: s.user, role: s.role }
+    req.session = { sessionId: s.sessionId, companyId: s.companyId, user: s.user, role: s.role, verified: s.verified === true }
     next()
     return
   }
 
-  // 2. Si falló, intenta verificar como token de Academia (Root Panel).
+  // 2. Si falló, intenta verificar como JWT root de turnos o academia (Root Panel).
   // Esto permite que el portal host sincronice configuraciones sin tener
-  // una sesión previa en el microfrontend (Req 5.8).
+  // una sesión previa en el microfrontend (Req 5.8). Solo se aceptan JWT con
+  // aud 'turnos' o 'academia' (o sin aud, emitidos antes de la transición) y
+  // rol root; root puede actuar sobre cualquier companyId.
   if (token) {
     try {
-      const academiaUser = verifyAcademiaToken(token)
+      const academiaUser = verifyJwt<{ userId?: string; role?: string }>(token, ['turnos', 'academia'])
       if (academiaUser && academiaUser.role === 'root') {
         // Inyectamos una sesión sintética de root para trazabilidad.
         req.session = {
