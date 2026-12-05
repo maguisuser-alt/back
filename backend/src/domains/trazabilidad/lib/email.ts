@@ -1,5 +1,6 @@
 import nodemailer from 'nodemailer'
 import { routeItems, totals, type SummaryLocation } from './operation-summary.js'
+import { safeFetch } from './safe-url.js'
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
@@ -118,8 +119,11 @@ async function collectAttachments(op: OperationEmailData): Promise<EmailAttachme
   const out: EmailAttachment[] = []
   for (const f of files) {
     try {
-      const r = await fetch(f.driveUrl as string)
-      if (!r.ok) continue
+      // Validación SSRF: solo URLs públicas https, redirecciones validadas (QA-08).
+      const r = await safeFetch(f.driveUrl as string)
+      if (!r || !r.ok) continue
+      const declared = Number(r.headers.get('content-length') ?? 0)
+      if (declared > 25 * 1024 * 1024) continue
       const buf = Buffer.from(await r.arrayBuffer())
       // Límite defensivo por adjunto (~25MB) para no exceder límites del proveedor.
       if (buf.length > 25 * 1024 * 1024) continue

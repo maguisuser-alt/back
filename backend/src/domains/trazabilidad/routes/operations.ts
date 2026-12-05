@@ -1,4 +1,4 @@
-import { Router } from 'express'
+import { Router, type Request } from 'express'
 import { getOperationsCollection, getProductsCatalogCollection, getMovementsCollection, getDb } from '../lib/mongodb.js'
 import { generateTrackingCode } from '../lib/tracking-code.js'
 import { uploadToDrive, deletePhotoStorage } from '../lib/drive-upload.js'
@@ -12,6 +12,7 @@ import { buildActivityFeed, type HistDoc, type LogDoc, type OpDoc } from '../lib
 import { toLocationRef, recordMovement } from '../lib/locations.js'
 import { mainDescription, resolveProductCode } from '../lib/product-variant.js'
 import { fieldsFromDescription, findMarkedRow, selectedFields, type SheetColumnsConfig } from '../lib/mark-fields.js'
+import { isAllowedRemoteUrl } from '../lib/safe-url.js'
 
 /**
  * Lee los lugares configurados y si la función de lugares está habilitada para
@@ -26,6 +27,26 @@ async function getCompanyLocationCtx(companyId: string | undefined): Promise<{ e
 }
 
 export const operationsRouter = Router()
+
+/**
+ * Con una sesión verificada (canje de JWT de turnos) solo se accede a
+ * operaciones de la propia empresa. Root y sesiones legacy sin cambios.
+ */
+function sessionCanAccess(req: Request, companyId: unknown): boolean {
+  const s = req.session
+  if (!s?.verified || s.role === 'root') return true
+  return String(companyId ?? '') === s.companyId
+}
+
+function splitEmails(list: string): string[] {
+  return list.split(/[,;]/).map((e) => e.trim().toLowerCase()).filter(Boolean)
+}
+
+function recipientsAllowed(requested: string, configured: string): boolean {
+  const allowed = new Set(splitEmails(configured))
+  const wanted = splitEmails(requested)
+  return wanted.length > 0 && wanted.every((e) => allowed.has(e))
+}
 
 /** Registra una entrada en el log de actividad de la empresa. */
 async function logActivity(
@@ -1530,13 +1551,17 @@ operationsRouter.post('/:trackingCode/attachment', async (req, res) => {
   const { trackingCode } = req.params
   const { url, mediaType, fileName, mimeType, comment } = req.body ?? {}
   if (!url) { res.status(400).json({ message: 'url es requerida.' }); return }
+  // QA-08: solo URLs públicas (https, sin hosts internos ni IPs privadas).
+  if (typeof url !== 'string' || !isAllowedRemoteUrl(url)) {
+    res.status(400).json({ message: 'url no permitida: debe ser una dirección https pública.', code: 'URL_NOT_ALLOWED' }); return
+  }
   if (mediaType !== 'audio' && mediaType !== 'document') {
     res.status(400).json({ message: "mediaType debe ser 'audio' o 'document'." }); return
   }
   try {
     const col = getOperationsCollection()
     const operation = await col.findOne({ trackingCode })
-    if (!operation) { res.status(404).json({ message: 'Operación no encontrada.' }); return }
+    if (!operation || !sessionCanAccess(req, operation.companyId)) { res.status(404).json({ message: 'Operación no encontrada.' }); return }
 
     const record = {
       stepIndex: 0,
@@ -2077,15 +2102,19 @@ operationsRouter.post('/:trackingCode/send-email', async (req, res) => {
   try {
     const col = getOperationsCollection()
     const op = await col.findOne({ trackingCode })
-    if (!op) { res.status(404).json({ message: 'Operación no encontrada.' }); return }
+    if (!op || !sessionCanAccess(req, op.companyId)) { res.status(404).json({ message: 'Operación no encontrada.' }); return }
 
     const companyId = op.companyId as string | undefined
-    let to = (toOverride ?? '').trim()
-
-    if (!to && companyId) {
-      const settings = await getDb().collection('company_settings').findOne({ companyId })
-      to = (settings?.emailTo as string) ?? ''
+    const settings = companyId ? await getDb().collection('company_settings').findOne({ companyId }) : null
+    const configuredTo = String((settings?.emailTo as string | undefined) ?? '').trim()
+    const requestedTo = typeof toOverride === 'string' ? toOverride.trim() : ''
+    // QA-08: el destinatario sale de la configuración de la empresa. Un `to` del
+    // body solo se acepta si todas sus direcciones están configuradas (o es root).
+    if (requestedTo && req.session?.role !== 'root' && !recipientsAllowed(requestedTo, configuredTo)) {
+      res.status(400).json({ message: 'Destinatario no permitido: usa el correo configurado de la empresa.', code: 'RECIPIENT_NOT_ALLOWED' })
+      return
     }
+    const to = requestedTo || configuredTo
     if (!to) {
       res.status(400).json({ message: 'No hay correo destinatario configurado para esta empresa.' })
       return
