@@ -19,7 +19,7 @@
 import { Boom } from '@hapi/boom'
 import makeWASocket, {
   DisconnectReason,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   type WASocket,
   type WAMessage,
@@ -57,6 +57,8 @@ export interface SessionStatus {
   /** Código de vinculación pendiente, o null. */
   pairingCode: string | null
   error: string | null
+  /** true/false si ya se sabe si la sesión está vinculada a un teléfono (undefined: aún no se cargó). */
+  linked?: boolean
 }
 
 export interface SessionManagerOptions {
@@ -90,6 +92,10 @@ interface State {
   pairingCode: string | null
   /** Número (solo dígitos) para el que se solicitó el pairing code. */
   pairingPhone: string | null
+  /** Vinculada a un teléfono (se sabe al cargar las credenciales). */
+  linked?: boolean
+  /** El usuario está vinculando (pidió QR o código) hasta este momento. */
+  linkUntil?: number
   /** Otro servidor tiene la sesión (host), o null. */
   remoteHolder?: string | null
   /** No volver a pedir el permiso antes de este momento (se cedió al otro servidor). */
@@ -97,6 +103,28 @@ interface State {
   /** Envíos en curso y último envío (no se cede la sesión mientras se envía). */
   activeSends?: number
   lastSendAt?: number
+}
+
+/**
+ * Versión de WhatsApp Web con la que se conecta. WhatsApp rechaza versiones
+ * viejas ANTES de mostrar el QR (no se podía vincular). Antes se pedía a un
+ * archivo de GitHub de Baileys que ya no existe (404) y siempre se usaba la
+ * versión incluida en la librería. Ahora se consulta a web.whatsapp.com
+ * (caché de 6 h); si falla, se usa la incluida en Baileys (sin `version`).
+ */
+type WaVersion = [number, number, number]
+let waVersionCache: { version: WaVersion | null; at: number } | null = null
+const WA_VERSION_TTL_MS = 6 * 60 * 60 * 1000
+async function resolveWaVersion(): Promise<WaVersion | null> {
+  if (waVersionCache && Date.now() - waVersionCache.at < WA_VERSION_TTL_MS) return waVersionCache.version
+  let version: WaVersion | null = null
+  try {
+    const r = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8_000) } as never)
+    if (r.isLatest) version = r.version as WaVersion
+  } catch { /* se usa la incluida */ }
+  waVersionCache = { version, at: Date.now() }
+  console.log(`[whatsapp] Versión de WhatsApp Web: ${version ? version.join('.') : 'la incluida en Baileys'}`)
+  return version
 }
 
 /** Opciones de arranque de una sesión. */
@@ -109,7 +137,12 @@ export interface StartOptions {
    * memoria y permisos sin que nadie estuviera escaneando.
    */
   onlyIfLinked?: boolean
+  /** Reintento interno durante la vinculación: no alarga la ventana. */
+  keepLinkWindow?: boolean
 }
+
+/** Tiempo durante el que se regeneran QR vencidos mientras el usuario vincula. */
+const LINK_WINDOW_MS = 3 * 60_000
 
 /** Backoff creciente para reconexión (ms): 2s, 5s, 10s, 20s, 30s (tope). */
 function reconnectDelay(attempts: number): number {
@@ -277,6 +310,7 @@ export class WhatsAppSessionManager {
       hasPairingCode: Boolean(S.pairingCode),
       pairingCode: S.pairingCode,
       error: S.lastError,
+      linked: S.linked,
     }
   }
 
@@ -354,6 +388,9 @@ export class WhatsAppSessionManager {
     const S = this.state(companyId, userId)
     // Servidor de respaldo en modo reenvío: nunca abre WhatsApp aquí.
     if (isWhatsAppRelay()) { S.lastError = 'WhatsApp se atiende en el servidor principal.'; return }
+    // Arranque pedido por el usuario (no automático): abre la ventana de
+    // vinculación, durante la cual un QR vencido o un corte se reintentan solos.
+    if (!opts.onlyIfLinked && !opts.keepLinkWindow) S.linkUntil = Date.now() + LINK_WINDOW_MS
     if (S.sock && (S.status === 'open' || S.status === 'connecting' || S.status === 'qr')) return
     if (S.starting) return
     S.starting = true
@@ -378,12 +415,13 @@ export class WhatsAppSessionManager {
       this.ensureHeartbeat()
 
       const { state, saveCreds } = await useMongoAuthState(this.opts.domain, this.opts.authCollection, key)
-      if (opts.onlyIfLinked && !isLinked(state.creds)) {
+      S.linked = isLinked(state.creds)
+      if (opts.onlyIfLinked && !S.linked) {
         // Nunca vinculada: no se abre un socket de QR que nadie va a escanear.
         await this.lease.release(this.leaseKey(key))
         return
       }
-      const { version } = await fetchLatestBaileysVersion()
+      const version = await resolveWaVersion()
 
       // Escrituras de claves/credenciales solo mientras este socket sea el
       // dueño de la sesión (ver `retired`).
@@ -395,7 +433,7 @@ export class WhatsAppSessionManager {
       }
 
       sock = makeWASocket({
-        version,
+        ...(version ? { version } : {}),
         // Caché en memoria de las claves de Signal: menos idas a Mongo por cada
         // mensaje (antes cada envío hacía decenas de lecturas y, con la base
         // lenta, el socket vencía por tiempo y se cerraba).
@@ -439,6 +477,8 @@ export class WhatsAppSessionManager {
           S.pairingPhone = null
           S.lastError = null
           S.reconnectAttempts = 0 // reconexión exitosa → reinicia el backoff
+          S.linked = true
+          S.linkUntil = 0
         }
         if (connection === 'close') {
           const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode
@@ -450,10 +490,17 @@ export class WhatsAppSessionManager {
           // Sesión que nunca llegó a vincularse (el QR o el código vencieron
           // sin escanear): no se reabre sola. Se genera otro cuando el usuario
           // vuelva a pedirlo desde la app.
-          if (!isLinked(state.creds)) {
+          S.linked = isLinked(state.creds)
+          if (!S.linked) {
             S.qrDataUrl = null
+            if ((S.linkUntil ?? 0) > Date.now()) {
+              // El usuario sigue vinculando: QR vencido o corte → otro QR.
+              S.lastError = null
+              setTimeout(() => { if (!S.sock && (S.linkUntil ?? 0) > Date.now()) void this.start(key, undefined, { keepLinkWindow: true }).catch(() => {}) }, 2_000)
+              return
+            }
             S.pairingCode = null
-            S.lastError = 'El código para vincular venció. Genera uno nuevo.'
+            S.lastError = 'El QR venció. Pulsa «Conectar» para generar otro.'
             void this.lease.release(this.leaseKey(key))
             return
           }
@@ -462,7 +509,8 @@ export class WhatsAppSessionManager {
           // limpiar credenciales y pedir nuevo QR.
           if (statusCode === DisconnectReason.loggedOut) {
             S.loggedOut = true
-            S.lastError = 'Sesión cerrada. Vuelve a escanear el QR.'
+            S.linked = false
+            S.lastError = 'WhatsApp cerró la sesión desde el teléfono. Vuelve a vincular.'
             void this.clearSession(key)
             return
           }
@@ -643,6 +691,8 @@ export class WhatsAppSessionManager {
     S.lastError = null
     S.remoteHolder = null
     S.yieldUntil = 0
+    S.linked = false
+    S.linkUntil = 0
     await this.lease.release(this.leaseKey(key))
     try {
       const { clear } = await useMongoAuthState(this.opts.domain, this.opts.authCollection, key)
