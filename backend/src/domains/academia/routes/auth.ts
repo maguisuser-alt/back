@@ -1,3 +1,4 @@
+import { respondServerError } from '../../../core/errors.js'
 import { Router } from 'express'
 import { signToken } from '../lib/auth.js'
 import { verifyToken as verifyTurnosToken } from '../../turnos/lib/auth.js'
@@ -82,7 +83,7 @@ authRouter.post('/embed', async (request, response) => {
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Error desconocido'
     console.error('[embed] Error:', message)
-    response.status(500).json({ message: 'Error en el acceso embebido.', detail: message })
+    respondServerError(response, error, 'Error en el acceso embebido.')
   }
 })
 
@@ -168,7 +169,7 @@ authRouter.post('/register-institution', async (request, response) => {
       response.status(503).json({ message: 'No se puede conectar a la base de datos. Verifica MongoDB Atlas (Network Access 0.0.0.0/0).', detail: message })
       return
     }
-    response.status(500).json({ message: 'Error interno al registrar la institución.', detail: message })
+    respondServerError(response, error, 'Error interno al registrar la institución.')
   }
 })
 
@@ -267,7 +268,7 @@ authRouter.post('/login', async (request, response) => {
       response.status(503).json({ message: 'No se puede conectar a la base de datos.', detail: message })
       return
     }
-    response.status(500).json({ message: 'Error interno al iniciar sesión.', detail: message })
+    respondServerError(response, error, 'Error interno al iniciar sesión.')
   }
 })
 

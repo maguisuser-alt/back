@@ -9,7 +9,9 @@ import { Router } from 'express'
 import swaggerUi from 'swagger-ui-express'
 import { dbNameOf } from '../../core/mongo.js'
 import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
+import { rejectMongoOperators } from '../../core/sanitize.js'
 import { loginRateLimit } from '../../core/rate-limit.js'
+import { requireWhatsAppTurnosAccess } from './middleware/whatsapp-access.js'
 import { openApiDocument } from './lib/openapi.js'
 import { authRouter } from './routes/auth.js'
 import { rootRouter } from './routes/root.js'
@@ -63,6 +65,8 @@ turnosRouter.use('/api/auth/login', loginRateLimit(), jsonAuth)
 turnosRouter.use('/api/root/login', loginRateLimit(), jsonAuth)
 turnosRouter.use(['/api/attendance', '/api/whatsapp-turnos', '/api/whatsapp-config'], jsonUpload)
 turnosRouter.use(jsonDefault)
+// Rechaza operadores de MongoDB en el body (inyección NoSQL, QA-12).
+turnosRouter.use(rejectMongoOperators)
 
 turnosRouter.use('/api/auth', authRouter)
 turnosRouter.use('/api/root', rootRouter)
@@ -81,7 +85,8 @@ turnosRouter.use('/api/reports', reportsRouter)
 
 // WhatsApp de Turnos: solo se monta si está habilitado por configuración.
 if (isWhatsAppTurnosEnabled()) {
-  turnosRouter.use('/api/whatsapp-turnos', whatsappTurnosRouter)
+  // Requiere JWT de turnos (o llamada interna de trazabilidad); antes era público (QA-06).
+  turnosRouter.use('/api/whatsapp-turnos', requireWhatsAppTurnosAccess, whatsappTurnosRouter)
   turnosRouter.use('/api/whatsapp-config', whatsappConfigRouter)
   console.log('[turnos] WhatsApp Turnos habilitado (ENABLE_WHATSAPP_TURNOS=true).')
 }

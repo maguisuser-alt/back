@@ -56,7 +56,7 @@ rootRouter.post('/login', (request, response) => {
   }
   const { username, password } = request.body as { username?: string; password?: string }
 
-  if (!username || !password) {
+  if (!username || !password || typeof username !== 'string' || typeof password !== 'string') {
     response.status(400).json({ message: 'Username y password son requeridos.' })
     return
   }

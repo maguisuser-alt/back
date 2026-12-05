@@ -49,8 +49,32 @@ interface SessionRecord extends SessionIdentity {
   lastActivity: number
 }
 
+/**
+ * Antigüedad máxima de un token (desde su emisión). Pasado este tiempo responde
+ * 401 SESSION_EXPIRED y el cliente renueva la sesión de forma transparente.
+ * Configurable con TRAZABILIDAD_SESSION_MAX_AGE_HOURS (default 7 días).
+ */
+export function sessionMaxAgeMs(): number {
+  const hours = Number(process.env.TRAZABILIDAD_SESSION_MAX_AGE_HOURS ?? 168)
+  return (Number.isFinite(hours) && hours > 0 ? hours : 168) * 60 * 60 * 1000
+}
+
+/** Sesiones sin actividad durante este tiempo se liberan de memoria (se re-hidratan desde el token si vuelven). */
+const IDLE_EVICT_MS = 2 * 60 * 60 * 1000
+/** Tope de sesiones en memoria: al superarlo se liberan las más antiguas (también se re-hidratan). */
+const MAX_SESSIONS_IN_MEMORY = 20_000
+
 /** Store de sesiones activas en memoria, indexado por sessionId. */
 const sessions = new Map<string, SessionRecord>()
+
+function rememberSession(record: SessionRecord): void {
+  sessions.set(record.sessionId, record)
+  if (sessions.size > MAX_SESSIONS_IN_MEMORY) {
+    // Map conserva el orden de inserción: la primera es la más antigua.
+    const oldest = sessions.keys().next().value
+    if (oldest !== undefined) sessions.delete(oldest)
+  }
+}
 
 /**
  * Sesiones revocadas explícitamente (logout). Se guardan por sessionId para que
@@ -59,7 +83,7 @@ const sessions = new Map<string, SessionRecord>()
  * backend; en ese caso el token caducará igualmente por su antigüedad (iat)
  * dentro de la ventana de inactividad.
  */
-const revoked = new Set<string>()
+const revoked = new Map<string, number>()
 
 /** Token payload que se firma y viaja al cliente. */
 interface TokenPayload {
@@ -93,7 +117,7 @@ export function createSession(identity: SessionIdentity): { token: string; sessi
     createdAt: now,
     lastActivity: now,
   }
-  sessions.set(sessionId, record)
+  rememberSession(record)
 
   const payload: TokenPayload = {
     sid: sessionId,
@@ -140,6 +164,11 @@ export function verifyToken(token: string | undefined): VerifyResult {
   }
 
   const now = Date.now()
+  // Caducidad por antigüedad del token (antes los tokens no caducaban nunca).
+  if (typeof payload.iat !== 'number' || now - payload.iat > sessionMaxAgeMs()) {
+    sessions.delete(payload.sid)
+    return { ok: false, reason: 'expired' }
+  }
   let session = sessions.get(payload.sid)
 
   // Resiliencia a reinicios del backend: el store de sesiones vive en memoria,
@@ -147,8 +176,8 @@ export function verifyToken(token: string | undefined): VerifyResult {
   // válida y no es más antiguo que la ventana de inactividad, RE-HIDRATAMOS la
   // sesión desde el payload en vez de rechazarlo con "no_session". Así un usuario
   // activo no queda fuera tras un reinicio; su token sigue sirviendo.
-  // El cierre de sesión por inactividad se eliminó: un token con firma válida
-  // sirve indefinidamente (salvo que se haya cerrado con logout). Si la sesión
+  // No hay cierre por inactividad: un token con firma válida sirve hasta su
+  // antigüedad máxima (sessionMaxAgeMs) salvo que se haya cerrado con logout. Si la sesión
   // no está en memoria (reinicio del backend), se re-hidrata desde el payload.
   if (!session) {
     // No revivir sesiones cerradas explícitamente (logout).
@@ -162,7 +191,7 @@ export function verifyToken(token: string | undefined): VerifyResult {
       createdAt: typeof payload.iat === 'number' ? payload.iat : now,
       lastActivity: now,
     }
-    sessions.set(session.sessionId, session)
+    rememberSession(session)
     return { ok: true, session }
   }
 
@@ -179,7 +208,7 @@ export function destroySession(token: string | undefined): boolean {
   try {
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as TokenPayload
     // Marca la sesión como revocada para que no se re-hidrate tras un reinicio.
-    revoked.add(payload.sid)
+    revoked.set(payload.sid, Date.now())
     return sessions.delete(payload.sid)
   } catch {
     return false
@@ -187,13 +216,21 @@ export function destroySession(token: string | undefined): boolean {
 }
 
 /**
- * Barrido periódico. El cierre de sesión por inactividad se eliminó, por lo que
- * ya NO se borran sesiones por antigüedad; solo se acota el set de revocados
- * para mantener la memoria bajo control. Devuelve 0 (no cierra sesiones).
+ * Barrido periódico: libera de memoria las sesiones sin actividad reciente (si el
+ * token sigue vigente se re-hidratan al volver) y olvida las revocaciones de
+ * tokens que ya caducaron por antigüedad (no pueden volver a ser válidos).
+ * Devuelve cuántas sesiones se liberaron.
  */
-export function sweepExpiredSessions(): number {
-  if (revoked.size > 10000) revoked.clear()
-  return 0
+export function sweepExpiredSessions(now = Date.now()): number {
+  let removed = 0
+  for (const [sid, record] of sessions) {
+    if (now - record.lastActivity > IDLE_EVICT_MS) { sessions.delete(sid); removed++ }
+  }
+  const maxAge = sessionMaxAgeMs()
+  for (const [sid, at] of revoked) {
+    if (now - at > maxAge) revoked.delete(sid)
+  }
+  return removed
 }
 
 /** Número de sesiones activas (diagnóstico). */

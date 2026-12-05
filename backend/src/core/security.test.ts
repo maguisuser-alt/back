@@ -87,3 +87,17 @@ describe('tenant desde la sesión (trazabilidad)', () => {
     assert.equal(verifyToken(legacy.token).session?.verified, false)
   })
 })
+
+describe('inyección NoSQL en el body (QA-12)', async () => {
+  const { findInjection } = await import('./sanitize.js')
+  it('detecta operadores y objetos en campos de identidad', () => {
+    assert.equal(findInjection({ companyId: { $ne: null } }), 'companyId')
+    assert.equal(findInjection({ filtro: { $gt: '' } }), 'filtro')
+    assert.equal(findInjection({ $where: '1' }), '$where')
+    assert.equal(findInjection({ trackingCode: ['a'] }), 'trackingCode')
+  })
+  it('no toca datos normales', () => {
+    assert.equal(findInjection({ companyId: 'c1', settings: { a: 1, nested: { b: 2 } }, rows: [{ x: 1 }] }), null)
+    assert.equal(findInjection(undefined), null)
+  })
+})

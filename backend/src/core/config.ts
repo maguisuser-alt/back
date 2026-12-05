@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto'
 /**
  * Configuración central de secretos.
  *
@@ -62,4 +63,13 @@ export function getAdminToken(): string | null {
 /** Paso 1 de la migración del login de Tracer: mantener /auth/session sin credenciales (default true). */
 export function isLegacyTracerSessionEnabled(): boolean {
   return (process.env.TRAZABILIDAD_LEGACY_SESSION ?? 'true').trim().toLowerCase() !== 'false'
+}
+
+/**
+ * Clave para llamadas internas servidor→servidor (p. ej. trazabilidad reenvía a
+ * /turnos/api/whatsapp-turnos). Se deriva de JWT_SECRET, así que todas las
+ * instancias que comparten el secreto la conocen y no hay que configurar nada.
+ */
+export function getInternalServiceKey(): string {
+  return createHmac('sha256', getJwtSecret()).update('ommex-internal-service-v1').digest('base64url')
 }

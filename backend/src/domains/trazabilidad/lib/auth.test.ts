@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createSession, verifyToken, destroySession, __resetSessionsForTest } from './auth.ts'
+import { createSession, verifyToken, destroySession, sweepExpiredSessions, __resetSessionsForTest } from './auth.ts'
 
 // Nota: sin AUTH_TOKEN_SECRET definido, el módulo usa un secreto temporal
 // estable dentro del proceso y sigue emitiendo tokens (Req 1.6/1.7).
@@ -52,4 +52,37 @@ test('token revocado (logout) NO se re-hidrata tras perder el store', () => {
   const r = verifyToken(token)
   assert.equal(r.ok, false)
   assert.equal(r.reason, 'no_session')
+})
+
+test('QA-09: un token más antiguo que la antigüedad máxima responde expired', () => {
+  const prev = process.env.TRAZABILIDAD_SESSION_MAX_AGE_HOURS
+  process.env.TRAZABILIDAD_SESSION_MAX_AGE_HOURS = '1'
+  try {
+    const realNow = Date.now
+    const { token } = createSession({ companyId: 'c-exp', user: 'ana', role: 'admin' })
+    Date.now = () => realNow() + 2 * 60 * 60 * 1000
+    try {
+      const r = verifyToken(token)
+      assert.equal(r.ok, false)
+      assert.equal(r.reason, 'expired')
+    } finally { Date.now = realNow }
+  } finally {
+    if (prev === undefined) delete process.env.TRAZABILIDAD_SESSION_MAX_AGE_HOURS
+    else process.env.TRAZABILIDAD_SESSION_MAX_AGE_HOURS = prev
+  }
+})
+
+test('QA-09: el barrido libera sesiones inactivas sin invalidar el token', () => {
+  const { token } = createSession({ companyId: 'c-sweep', user: 'ana', role: 'admin' })
+  const removed = sweepExpiredSessions(Date.now() + 3 * 60 * 60 * 1000)
+  assert.ok(removed >= 1)
+  assert.equal(verifyToken(token).ok, true) // se re-hidrata desde el token
+})
+
+test('QA-09: un logout sigue revocado aunque haya muchas revocaciones', () => {
+  const { token } = createSession({ companyId: 'c-rev', user: 'ana', role: 'admin' })
+  destroySession(token)
+  sweepExpiredSessions()
+  __resetSessionsForTest()
+  assert.equal(verifyToken(token).ok, false)
 })

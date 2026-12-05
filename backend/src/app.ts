@@ -86,17 +86,22 @@ app.get('/health', (_req, res) => {
 })
 
 app.get('/health/db', async (_req, res) => {
+  // Pings en paralelo y con tope de 3 s: con Mongo caído responde 503 rápido
+  // en vez de tardar ~30 s (QA-15).
+  const TIMEOUT_MS = 3000
+  const domains = ['turnos', 'trazabilidad', 'academia'] as const
+  const results = await Promise.allSettled(domains.map((domain) => Promise.race([
+    ping(domain),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), TIMEOUT_MS).unref()),
+  ])))
   const databases: Record<string, string> = {}
   let allOk = true
-  for (const domain of ['turnos', 'trazabilidad', 'academia'] as const) {
-    try {
-      await ping(domain)
-      databases[domain] = `${dbNameOf(domain)}:connected`
-    } catch {
-      databases[domain] = `${dbNameOf(domain)}:disconnected`
-      allOk = false
-    }
-  }
+  results.forEach((result, i) => {
+    const domain = domains[i]
+    const ok = result.status === 'fulfilled'
+    databases[domain] = `${dbNameOf(domain)}:${ok ? 'connected' : 'disconnected'}`
+    if (!ok) allOk = false
+  })
   res.status(allOk ? 200 : 503).json({ status: allOk ? 'ok' : 'degraded', databases })
 })
 

@@ -8,6 +8,7 @@
 import { Router } from 'express'
 import { dbNameOf } from '../../core/mongo.js'
 import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
+import { rejectMongoOperators } from '../../core/sanitize.js'
 import { loginRateLimit } from '../../core/rate-limit.js'
 import { academicRouter } from './routes/academic.js'
 import { mfeRouter } from './routes/mfe.js'
@@ -42,6 +43,8 @@ academiaRouter.use('/api/root/login', loginRateLimit(), jsonAuth)
 academiaRouter.use('/api/auth/embed', jsonAuth)
 academiaRouter.use('/api/academic-attendance', jsonUpload)
 academiaRouter.use(jsonDefault)
+// Rechaza operadores de MongoDB en el body (inyección NoSQL, QA-12).
+academiaRouter.use(rejectMongoOperators)
 
 academiaRouter.use('/api/auth', authRouter)
 academiaRouter.use('/api/root', rootRouter)

@@ -25,6 +25,7 @@ import { shouldForwardToTurnos } from '../lib/turnos-link.js'
 import { routeLine, totalsLine, type SummaryOp } from '../lib/operation-summary.js'
 import { buildHeader, groupGeneralItems, productCaption, typeLabel, type Shortfall } from '../lib/wa-message.js'
 import { captureResponse, createJobStore, type SendJob } from '../lib/send-jobs.js'
+import { getInternalServiceKey } from '../../../core/config.js'
 
 export const whatsappWebRouter = Router()
 
@@ -248,7 +249,8 @@ async function forwardToTurnos(
   }
   const res = await fetch(url.toString(), {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    // Clave interna: /whatsapp-turnos exige autenticación (QA-06) y este reenvío es servidor→servidor.
+    headers: { 'Content-Type': 'application/json', 'X-Ommex-Internal': getInternalServiceKey() },
     body: body ? JSON.stringify(body) : undefined,
   })
   const text = await res.text()

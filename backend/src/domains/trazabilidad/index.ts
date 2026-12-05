@@ -8,6 +8,7 @@
  */
 import { Router } from 'express'
 import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
+import { rejectMongoOperators } from '../../core/sanitize.js'
 import { requireToken } from './middleware/requireToken.js'
 import { enforceSessionTenant } from './middleware/tenant.js'
 import { requireAdmin } from './middleware/requireAdmin.js'
@@ -40,6 +41,8 @@ trazabilidadRouter.use(
   jsonUpload,
 )
 trazabilidadRouter.use(jsonDefault)
+// Rechaza operadores de MongoDB en el body (inyección NoSQL, QA-12).
+trazabilidadRouter.use(rejectMongoOperators)
 
 // ── Rutas PÚBLICAS (sin token) ──
 trazabilidadRouter.use('/api/auth', authRouter)
@@ -128,7 +131,7 @@ export async function initTrazabilidad(): Promise<void> {
   // Barrido periódico (cada 10 min): solo acota memoria de sesiones.
   setInterval(() => {
     const removed = sweepExpiredSessions()
-    if (removed > 0) console.log(`[trazabilidad][auth] ${removed} sesión(es) cerrada(s) por inactividad.`)
+    if (removed > 0) console.log(`[trazabilidad][auth] ${removed} sesión(es) inactiva(s) liberada(s) de memoria.`)
   }, 10 * 60 * 1000)
 
   try {

@@ -13,6 +13,7 @@ import {
   updateUserInvitation,
 } from '../lib/database.js'
 import type { Company, CompanyType, DatabaseSchema, Position, User } from '../types.js'
+import { respondServerError } from '../../../core/errors.js'
 
 export const authRouter = Router()
 
@@ -119,7 +120,7 @@ authRouter.post('/register-company', async (request, response) => {
       return
     }
 
-    response.status(500).json({ message: 'Error interno al registrar empresa.', detail: message })
+    respondServerError(response, error, 'Error interno al registrar empresa.')
   }
 })
 
@@ -185,7 +186,7 @@ authRouter.post('/login', async (request, response) => {
       return
     }
 
-    response.status(500).json({ message: 'Error interno al iniciar sesión.', detail: message })
+    respondServerError(response, error, 'Error interno al iniciar sesión.')
   }
 })
 
@@ -241,7 +242,7 @@ authRouter.get('/session', requireAuth, async (request, response) => {
     response.json({ ...payload, version })
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Error desconocido'
-    response.status(500).json({ message: 'No se pudo leer la sesión.', detail: message })
+    respondServerError(response, error, 'No se pudo leer la sesión.')
   }
 })
 
