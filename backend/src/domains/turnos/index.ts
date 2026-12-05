@@ -8,6 +8,8 @@
 import { Router } from 'express'
 import swaggerUi from 'swagger-ui-express'
 import { dbNameOf } from '../../core/mongo.js'
+import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
+import { loginRateLimit } from '../../core/rate-limit.js'
 import { openApiDocument } from './lib/openapi.js'
 import { authRouter } from './routes/auth.js'
 import { rootRouter } from './routes/root.js'
@@ -55,6 +57,12 @@ turnosRouter.get('/health/db', async (_req, res) => {
 })
 
 turnosRouter.use('/api-docs', swaggerUi.serve, swaggerUi.setup(openApiDocument))
+
+// Límites de cuerpo y de intentos (ver core/body-limits.ts y core/rate-limit.ts).
+turnosRouter.use('/api/auth/login', loginRateLimit(), jsonAuth)
+turnosRouter.use('/api/root/login', loginRateLimit(), jsonAuth)
+turnosRouter.use(['/api/attendance', '/api/whatsapp-turnos', '/api/whatsapp-config'], jsonUpload)
+turnosRouter.use(jsonDefault)
 
 turnosRouter.use('/api/auth', authRouter)
 turnosRouter.use('/api/root', rootRouter)

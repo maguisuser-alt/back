@@ -25,6 +25,17 @@ export function createErrorHandler(
       res.status(err.status).json({ message: err.message, code: err.code })
       return
     }
+    // Errores del parser JSON (body-parser): cuerpo demasiado grande o JSON inválido.
+    const parserError = err as { type?: unknown; status?: unknown } | null
+    if (parserError && typeof parserError.type === 'string' && typeof parserError.status === 'number'
+      && parserError.status >= 400 && parserError.status < 500) {
+      const tooLarge = parserError.status === 413
+      res.status(parserError.status).json({
+        message: tooLarge ? 'La petición es demasiado grande.' : 'Cuerpo de la petición inválido.',
+        code: tooLarge ? 'PAYLOAD_TOO_LARGE' : 'BAD_REQUEST',
+      })
+      return
+    }
     if (isMongoUnavailable(err)) {
       res.status(503).json({ message: 'Base de datos no disponible. Verifica la conexión a MongoDB Atlas.', code: 'DB_UNAVAILABLE' })
       return

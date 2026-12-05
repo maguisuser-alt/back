@@ -7,6 +7,8 @@
  */
 import { Router } from 'express'
 import { dbNameOf } from '../../core/mongo.js'
+import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
+import { loginRateLimit } from '../../core/rate-limit.js'
 import { academicRouter } from './routes/academic.js'
 import { mfeRouter } from './routes/mfe.js'
 import { academicAttendanceRouter } from './routes/academic-attendance.js'
@@ -33,6 +35,13 @@ academiaRouter.get('/api/health/db', async (_req, res) => {
     res.status(503).json({ status: 'disconnected', error: message })
   }
 })
+
+// Límites de cuerpo y de intentos (ver core/body-limits.ts y core/rate-limit.ts).
+academiaRouter.use('/api/auth/login', loginRateLimit(), jsonAuth)
+academiaRouter.use('/api/root/login', loginRateLimit(), jsonAuth)
+academiaRouter.use('/api/auth/embed', jsonAuth)
+academiaRouter.use('/api/academic-attendance', jsonUpload)
+academiaRouter.use(jsonDefault)
 
 academiaRouter.use('/api/auth', authRouter)
 academiaRouter.use('/api/root', rootRouter)

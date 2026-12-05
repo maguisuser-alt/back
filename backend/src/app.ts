@@ -15,6 +15,7 @@
  */
 import cors from 'cors'
 import express from 'express'
+import helmet from 'helmet'
 import { createErrorHandler, notFoundHandler } from './core/http.js'
 import { dbNameOf, ping } from './core/mongo.js'
 import { turnosRouter } from './domains/turnos/index.js'
@@ -25,6 +26,19 @@ export const app = express()
 
 // ETag desactivado: evita 304 con cuerpo vacío en el polling de operaciones.
 app.set('etag', false)
+
+// Render (y Fly) ponen un proxy delante: confiar en 1 salto para que req.ip sea
+// la IP del cliente (la usan los límites de intentos de login). Ajustable con TRUST_PROXY_HOPS.
+app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS ?? 1))
+
+// Cabeceras de seguridad. Sin CSP (es una API; Swagger UI la necesitaría relajada),
+// sin X-Frame-Options (los frontends pueden mostrar documentos servidos aquí) y con
+// CORP cross-origin para que los frontends en otros dominios sigan cargando imágenes.
+app.use(helmet({
+  contentSecurityPolicy: false,
+  frameguard: false,
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
+}))
 
 // Dev local: CUALQUIER puerto en `localhost` o `127.0.0.1`. Vite imprime la URL
 // como http://127.0.0.1:517x, que antes no estaba en la lista blanca: el
@@ -46,8 +60,9 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization'],
 }))
 
-// Límite alto: trazabilidad sube fotos grandes (antes 60mb; turnos usaba 10mb).
-app.use(express.json({ limit: '60mb' }))
+// El parser JSON (y su límite de tamaño) se define en cada dominio: 60 MB solo en
+// las rutas que reciben fotos/documentos en base64; el resto usa límites menores.
+// Ver core/body-limits.ts.
 
 /**
  * Nivel de la API. Los frontends solo usan un servidor cuyo nivel sea igual o

@@ -7,7 +7,10 @@
  * las rutas quedan como /trazabilidad/api/...
  */
 import { Router } from 'express'
+import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
 import { requireToken } from './middleware/requireToken.js'
+import { enforceSessionTenant } from './middleware/tenant.js'
+import { requireAdmin } from './middleware/requireAdmin.js'
 import { connectToMongo } from './lib/mongodb.js'
 import { authRouter } from './routes/auth.js'
 import { operationsRouter } from './routes/operations.js'
@@ -30,26 +33,36 @@ trazabilidadRouter.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'ommex-tracer', timestamp: new Date().toISOString() })
 })
 
+// ── Límites de cuerpo (ver core/body-limits.ts): 60 MB solo donde llegan fotos/documentos ──
+trazabilidadRouter.use('/api/auth', jsonAuth)
+trazabilidadRouter.use(
+  ['/api/operations', '/api/photos', '/api/uploads', '/api/sheets', '/api/received', '/api/whatsapp', '/api/whatsapp-web'],
+  jsonUpload,
+)
+trazabilidadRouter.use(jsonDefault)
+
 // ── Rutas PÚBLICAS (sin token) ──
 trazabilidadRouter.use('/api/auth', authRouter)
 
-// ── Rutas PROTEGIDAS (requieren token de sesión válido) ──
-trazabilidadRouter.use('/api/operations', requireToken, operationsRouter)
-trazabilidadRouter.use('/api/photos', requireToken, photosRouter)
-trazabilidadRouter.use('/api/settings', requireToken, settingsRouter)
-trazabilidadRouter.use('/api/mfe', requireToken, mfeRouter)
-trazabilidadRouter.use('/api/sheets', requireToken, sheetsRouter)
-trazabilidadRouter.use('/api/received', requireToken, receivedRouter)
-trazabilidadRouter.use('/api/uploads', requireToken, uploadsRouter)
-trazabilidadRouter.use('/api/whatsapp', requireToken, whatsappRouter)
+// ── Rutas PROTEGIDAS (token de sesión válido). enforceSessionTenant: en sesiones
+// verificadas (canje de JWT de turnos) la empresa sale de la sesión, no del body/query.
+const protectedRoute = [requireToken, enforceSessionTenant]
+trazabilidadRouter.use('/api/operations', protectedRoute, operationsRouter)
+trazabilidadRouter.use('/api/photos', protectedRoute, photosRouter)
+trazabilidadRouter.use('/api/settings', protectedRoute, settingsRouter)
+trazabilidadRouter.use('/api/mfe', protectedRoute, mfeRouter)
+trazabilidadRouter.use('/api/sheets', protectedRoute, sheetsRouter)
+trazabilidadRouter.use('/api/received', protectedRoute, receivedRouter)
+trazabilidadRouter.use('/api/uploads', protectedRoute, uploadsRouter)
+trazabilidadRouter.use('/api/whatsapp', protectedRoute, whatsappRouter)
 // WhatsApp Web (Baileys, vía QR) — módulo opcional, solo si está habilitado.
 if (process.env.ENABLE_WHATSAPP_WEB === 'true') {
-  trazabilidadRouter.use('/api/whatsapp-web', requireToken, whatsappWebRouter)
+  trazabilidadRouter.use('/api/whatsapp-web', protectedRoute, whatsappWebRouter)
   console.log('[trazabilidad] WhatsApp Web (Baileys) HABILITADO en /trazabilidad/api/whatsapp-web')
 }
 
-// Rutas administrativas (sin token, igual que antes)
-trazabilidadRouter.use('/api/admin', adminRouter)
+// Rutas administrativas: exigen JWT root (turnos/academia) o la cabecera X-Admin-Token = ADMIN_TOKEN.
+trazabilidadRouter.use('/api/admin', requireAdmin, adminRouter)
 
 /** Evita programar el barrido/arranque más de una vez (reintentos de conexión). */
 let cleanupScheduled = false

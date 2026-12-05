@@ -1,5 +1,6 @@
 /**
- * Rutas administrativas del dominio TRAZABILIDAD (sin token, igual que antes).
+ * Rutas administrativas del dominio TRAZABILIDAD. Protegidas en index.ts con
+ * requireAdmin (JWT root o cabecera X-Admin-Token = ADMIN_TOKEN).
  * Portadas desde el server.ts original de trasabilidad-product/backend.
  */
 import { Router } from 'express'
@@ -9,11 +10,9 @@ import { runCleanupOldOperations } from '../jobs/cleanupOldOperations.js'
 
 export const adminRouter = Router()
 
-// Endpoint manual de limpieza (útiles para cron externo, p. ej. cron-job.org).
+// Endpoint manual de limpieza (útil para cron externo, p. ej. cron-job.org, con X-Admin-Token).
+// Solo POST: un GET no debe borrar datos (el GET anterior se eliminó).
 adminRouter.post('/cleanup', asyncHandler(async (_req, res) => {
-  res.json(await runCleanupOldOperations())
-}))
-adminRouter.get('/cleanup', asyncHandler(async (_req, res) => {
   res.json(await runCleanupOldOperations())
 }))
 
