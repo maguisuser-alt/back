@@ -103,3 +103,11 @@ export async function listSavedSessionKeys(domain: Domain, collectionName: strin
   const docs = await col.find({ dataId: 'creds' }).project({ sessionId: 1 }).toArray()
   return docs.map((d) => String(d.sessionId)).filter(Boolean)
 }
+
+/**
+ * true si las credenciales ya están vinculadas a un teléfono (se escaneó el QR
+ * o se usó el código). Unas credenciales recién creadas, sin vincular, no lo están.
+ */
+export function isLinked(creds: Pick<AuthenticationCreds, 'registered' | 'me'> | null | undefined): boolean {
+  return Boolean(creds && (creds.registered || creds.me?.id))
+}

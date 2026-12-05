@@ -69,8 +69,9 @@ whatsappTurnosRouter.get('/status', (req, res) => {
 whatsappTurnosRouter.post('/start', async (req, res) => {
   const companyId = (req.body?.companyId as string) || (req.query.companyId as string) || undefined
   const userId = reqUserId(req)
+  const resumeOnly = req.body?.resumeOnly === true
   try {
-    await startWhatsAppTurnos(companyId, userId)
+    await startWhatsAppTurnos(companyId, userId, { onlyIfLinked: resumeOnly })
     res.json(getStatus(companyId, userId))
   } catch (err) {
     res.status(502).json({ message: err instanceof Error ? err.message : 'No se pudo iniciar WhatsApp de Turnos.' })

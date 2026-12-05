@@ -16,7 +16,7 @@
  * sobrevivir a los reinicios.
  */
 
-import { WhatsAppSessionManager, toJid as toJidShared } from '../../../whatsapp/session-manager.js'
+import { WhatsAppSessionManager, toJid as toJidShared, type StartOptions } from '../../../whatsapp/session-manager.js'
 import { getDb } from './mongodb.js'
 import { toDirectImageUrl } from './image-url.js'
 import { mapLimit } from './wa-message.js'
@@ -103,8 +103,8 @@ export async function requestPairingCode(
 }
 
 /** Inicia (o reutiliza) la conexión con WhatsApp Web para una compañía/usuario. Idempotente. */
-export async function startWhatsAppWeb(companyId?: string, userId?: string): Promise<void> {
-  return manager.start(companyId, userId)
+export async function startWhatsAppWeb(companyId?: string, userId?: string, opts?: StartOptions): Promise<void> {
+  return manager.start(companyId, userId, opts)
 }
 
 /**

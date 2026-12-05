@@ -95,11 +95,13 @@ export interface AcquireResult {
   holder?: LeaseDoc
   /** Se pidió el permiso al dueño actual. */
   handoffRequested?: boolean
+  /** No se pudo consultar la base de permisos (se reintenta más tarde). */
+  unavailable?: boolean
 }
 
 /**
- * Cliente de permisos. Si la base falla, se permite conectar (comportamiento
- * anterior) para no dejar WhatsApp sin servicio por un problema de Mongo.
+ * Cliente de permisos. Si la base falla al pedir el permiso NO se conecta
+ * (se reintenta); si falla al renovarlo, se conserva la conexión actual.
  */
 export function createLeaseClient(store: LeaseStore, me: LeaseIdentity, now: () => number = Date.now) {
   const docFor = (key: string): LeaseDoc => ({
@@ -117,7 +119,10 @@ export function createLeaseClient(store: LeaseStore, me: LeaseIdentity, now: () 
       }
       return { ok: false, holder: cur! }
     } catch {
-      return { ok: true }
+      // Sin poder comprobar quién tiene la sesión NO se conecta: si el otro
+      // servidor la tiene abierta, conectarse a la vez cierra las dos y puede
+      // hacer que WhatsApp desvincule el dispositivo. El watchdog reintenta.
+      return { ok: false, unavailable: true }
     }
   }
   return {

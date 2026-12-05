@@ -17,7 +17,7 @@
  */
 
 import { generateWAMessageFromContent, proto, type WAMessage } from '@whiskeysockets/baileys'
-import { WhatsAppSessionManager, toJid as toJidShared } from '../../../whatsapp/session-manager.js'
+import { WhatsAppSessionManager, toJid as toJidShared, type StartOptions } from '../../../whatsapp/session-manager.js'
 import { getDb } from './mongodb.js'
 
 const MESSAGES_COLLECTION = 'whatsapp_turnos_messages'
@@ -94,8 +94,8 @@ export async function requestPairingCode(
   return manager.requestPairingCode(companyId, userId, phoneNumber)
 }
 
-export async function startWhatsAppTurnos(companyId?: string, userId?: string): Promise<void> {
-  return manager.start(companyId, userId)
+export async function startWhatsAppTurnos(companyId?: string, userId?: string, opts?: StartOptions): Promise<void> {
+  return manager.start(companyId, userId, opts)
 }
 
 /**

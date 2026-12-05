@@ -46,11 +46,13 @@ test('despliegue: la instancia nueva del mismo servicio pide el permiso a la vie
   assert.equal(decideAcquire(null, secondary, 0), 'insert')
 })
 
-test('si la base falla se permite conectar (como antes)', async () => {
+test('si la base falla NO se conecta (evita dos conexiones a la vez), pero se conserva la ya abierta', async () => {
   const broken = memoryLeaseStore()
   broken.find = async () => { throw new Error('mongo caído') }
   const c = createLeaseClient(broken, secondary)
-  assert.equal((await c.acquire('k')).ok, true)
+  const r = await c.acquire('k')
+  assert.equal(r.ok, false)
+  assert.equal(r.unavailable, true)
   assert.equal(await c.renew('k', false), 'ok')
   assert.equal(await c.heldElsewhere('k'), null)
 })

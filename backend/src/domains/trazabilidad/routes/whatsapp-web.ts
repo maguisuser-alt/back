@@ -373,14 +373,17 @@ whatsappWebRouter.get('/status', async (req, res) => {
 whatsappWebRouter.post('/start', async (req, res) => {
   const companyId = (req.body?.companyId as string) || (req.query.companyId as string) || undefined
   const userId = reqUserId(req)
+  // resumeOnly: solo reconectar una sesión ya vinculada (arranque automático
+  // de la app); no abre un QR nuevo que nadie va a escanear.
+  const resumeOnly = req.body?.resumeOnly === true
   if (await isUnifiedMode(companyId)) {
-    const r = await forwardToTurnos('/start', 'POST', { companyId, userId })
+    const r = await forwardToTurnos('/start', 'POST', { companyId, userId, resumeOnly })
     return res.status(r.status).json(r.data)
   }
   try {
     // Si la sesión ya está abierta en el otro servidor no se conecta aquí
     // (dos conexiones a la vez se cierran entre sí).
-    if (!(await openElsewhere(companyId, userId).catch(() => null))) await startWhatsAppWeb(companyId, userId)
+    if (!(await openElsewhere(companyId, userId).catch(() => null))) await startWhatsAppWeb(companyId, userId, { onlyIfLinked: resumeOnly })
     res.json(await getStatusShared(companyId, userId).catch(() => getStatus(companyId, userId)))
   } catch (err) {
     res.status(502).json({ message: err instanceof Error ? err.message : 'No se pudo iniciar WhatsApp Web.' })

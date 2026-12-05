@@ -20,13 +20,14 @@ import { Boom } from '@hapi/boom'
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore,
   type WASocket,
   type WAMessage,
 } from '@whiskeysockets/baileys'
 import QRCode from 'qrcode'
 import pino from 'pino'
 import { getDb, type Domain } from '../core/mongo.js'
-import { useMongoAuthState, listSavedSessionKeys } from './auth-mongo.js'
+import { useMongoAuthState, listSavedSessionKeys, isLinked } from './auth-mongo.js'
 import { createLeaseClient, defaultIdentity, LEASE_RENEW_MS, mongoLeaseStore, type LeaseClient } from './session-lease.js'
 
 /** Identidad de este proceso para el permiso de sesión (una por proceso). */
@@ -97,6 +98,18 @@ interface State {
   lastSendAt?: number
 }
 
+/** Opciones de arranque de una sesión. */
+export interface StartOptions {
+  /**
+   * Solo conectar si la sesión ya está vinculada (tiene credenciales de un
+   * teléfono). Lo usan las reconexiones automáticas, el watchdog y la
+   * reanudación al arrancar: antes abrían sockets de QR para sesiones nunca
+   * vinculadas y los reabrían en bucle cada vez que el QR vencía, ocupando
+   * memoria y permisos sin que nadie estuviera escaneando.
+   */
+  onlyIfLinked?: boolean
+}
+
 /** Backoff creciente para reconexión (ms): 2s, 5s, 10s, 20s, 30s (tope). */
 function reconnectDelay(attempts: number): number {
   const steps = [2000, 5000, 10000, 20000, 30000]
@@ -130,6 +143,8 @@ export class WhatsAppSessionManager {
   /** Permiso por sesión: solo un servidor conecta a la vez (ver session-lease.ts). */
   private readonly lease: LeaseClient
   private heartbeat: ReturnType<typeof setInterval> | null = null
+  /** Sockets cedidos al otro servidor: sus escrituras de credenciales se descartan. */
+  private readonly retired = new WeakSet<WASocket>()
 
   constructor(opts: SessionManagerOptions) {
     this.opts = opts
@@ -196,6 +211,11 @@ export class WhatsAppSessionManager {
       // Otro servidor tiene o pidió la sesión: se cierra la conexión de aquí
       // SIN cerrar sesión (las credenciales siguen sirviendo allá).
       const sock = S.sock
+      // Desde aquí este socket ya no puede escribir credenciales: el otro
+      // servidor las está usando y una escritura tardía de aquí las pisaría
+      // con datos viejos (causa de desvinculaciones: WhatsApp invalida el
+      // dispositivo cuando las claves no cuadran).
+      this.retired.add(sock)
       S.sock = null
       S.status = 'disconnected'
       S.remoteHolder = 'otro servidor'
@@ -214,7 +234,7 @@ export class WhatsAppSessionManager {
     S.sock = null
     S.status = 'disconnected'
     try { sock.end(undefined) } catch { /* ya cerrado */ }
-    void this.start(key).catch(() => { /* el watchdog reintenta */ })
+    void this.start(key, undefined, { onlyIfLinked: true }).catch(() => { /* el watchdog reintenta */ })
   }
 
   /** true si el canal está habilitado por variable de entorno. */
@@ -327,7 +347,7 @@ export class WhatsAppSessionManager {
   }
 
   /** Inicia (o reutiliza) la conexión con WhatsApp Web para una compañía/usuario. Idempotente. */
-  async start(companyId?: string, userId?: string): Promise<void> {
+  async start(companyId?: string, userId?: string, opts: StartOptions = {}): Promise<void> {
     if (!this.isEnabled()) throw new Error(this.opts.disabledMessage)
     const key = this.key(companyId, userId)
     const S = this.state(companyId, userId)
@@ -340,22 +360,43 @@ export class WhatsAppSessionManager {
       // (conectarse a la vez cerraba la conexión del otro y fallaban las fotos).
       if ((S.yieldUntil ?? 0) > Date.now()) return
       const got = await this.lease.acquire(this.leaseKey(key))
+      if (!got.ok && got.unavailable) {
+        S.lastError = 'No se pudo comprobar la sesión de WhatsApp. Reintentando…'
+        return
+      }
       if (!got.ok) {
         S.remoteHolder = got.holder?.host ?? 'otro servidor'
         S.lastError = `WhatsApp está activo en ${S.remoteHolder}.`
         // Se pidió la sesión al otro servidor: volver a intentar cuando la suelte.
-        if (got.handoffRequested) setTimeout(() => { if (!S.sock && !S.loggedOut) void this.start(key).catch(() => {}) }, 25_000)
+        if (got.handoffRequested) setTimeout(() => { if (!S.sock && !S.loggedOut) void this.start(key, undefined, { onlyIfLinked: true }).catch(() => {}) }, 25_000)
         return
       }
       S.remoteHolder = null
       this.ensureHeartbeat()
 
       const { state, saveCreds } = await useMongoAuthState(this.opts.domain, this.opts.authCollection, key)
+      if (opts.onlyIfLinked && !isLinked(state.creds)) {
+        // Nunca vinculada: no se abre un socket de QR que nadie va a escanear.
+        await this.lease.release(this.leaseKey(key))
+        return
+      }
       const { version } = await fetchLatestBaileysVersion()
 
-      const sock = makeWASocket({
+      // Escrituras de claves/credenciales solo mientras este socket sea el
+      // dueño de la sesión (ver `retired`).
+      let sock: WASocket | null = null
+      const writable = () => !sock || !this.retired.has(sock)
+      const guardedKeys = {
+        get: state.keys.get,
+        set: async (data: Parameters<typeof state.keys.set>[0]) => { if (writable()) await state.keys.set(data) },
+      }
+
+      sock = makeWASocket({
         version,
-        auth: state,
+        // Caché en memoria de las claves de Signal: menos idas a Mongo por cada
+        // mensaje (antes cada envío hacía decenas de lecturas y, con la base
+        // lenta, el socket vencía por tiempo y se cerraba).
+        auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(guardedKeys, waLogger as never) },
         printQRInTerminal: false,
         markOnlineOnConnect: false,
         logger: waLogger as never,
@@ -372,7 +413,7 @@ export class WhatsAppSessionManager {
       S.lastError = null
       S.loggedOut = false
 
-      sock.ev.on('creds.update', saveCreds)
+      sock.ev.on('creds.update', () => { if (writable()) void saveCreds() })
 
       sock.ev.on('connection.update', (update) => {
         const { connection, lastDisconnect, qr } = update
@@ -387,6 +428,7 @@ export class WhatsAppSessionManager {
           QRCode.toDataURL(qr).then((url) => { S.qrDataUrl = url }).catch(() => { /* noop */ })
         }
         if (connection === 'open') {
+          void this.logEvent(key, 'open')
           S.status = 'open'
           S.qrDataUrl = null
           // El código de vinculación ya se usó (o dejó de ser necesario): limpiar.
@@ -400,6 +442,18 @@ export class WhatsAppSessionManager {
           S.status = 'disconnected'
           S.sock = null
           S.starting = false
+          void this.logEvent(key, 'close', statusCode, lastDisconnect?.error)
+
+          // Sesión que nunca llegó a vincularse (el QR o el código vencieron
+          // sin escanear): no se reabre sola. Se genera otro cuando el usuario
+          // vuelva a pedirlo desde la app.
+          if (!isLinked(state.creds)) {
+            S.qrDataUrl = null
+            S.pairingCode = null
+            S.lastError = 'El código para vincular venció. Genera uno nuevo.'
+            void this.lease.release(this.leaseKey(key))
+            return
+          }
 
           // loggedOut: el usuario cerró sesión desde el teléfono → NO reconectar,
           // limpiar credenciales y pedir nuevo QR.
@@ -416,7 +470,7 @@ export class WhatsAppSessionManager {
           if (statusCode === DisconnectReason.connectionReplaced) {
             S.lastError = 'Conexión reemplazada por otra sesión. Reintentando…'
             S.reconnectAttempts = Math.min(S.reconnectAttempts + 1, 10)
-            setTimeout(() => { if (!S.loggedOut && !S.sock) void this.start(key) }, 15_000)
+            setTimeout(() => { if (!S.loggedOut && !S.sock) void this.start(key, undefined, { onlyIfLinked: true }).catch(() => {}) }, 15_000)
             return
           }
 
@@ -427,7 +481,7 @@ export class WhatsAppSessionManager {
           S.lastError = statusCode
             ? `Conexión cerrada (código ${statusCode}). Reconectando…`
             : 'Conexión cerrada. Reconectando…'
-          setTimeout(() => { if (!S.loggedOut && !S.sock) void this.start(key) }, delay)
+          setTimeout(() => { if (!S.loggedOut && !S.sock) void this.start(key, undefined, { onlyIfLinked: true }).catch(() => {}) }, delay)
         }
       })
 
@@ -458,7 +512,7 @@ export class WhatsAppSessionManager {
       if (S.loggedOut) continue
       if (S.status === 'open' || S.status === 'connecting' || S.status === 'qr') continue
       if (S.sock || S.starting) continue
-      try { await this.start(key) } catch { /* reintenta en el próximo ciclo */ }
+      try { await this.start(key, undefined, { onlyIfLinked: true }) } catch { /* reintenta en el próximo ciclo */ }
     }
   }
 
@@ -472,7 +526,7 @@ export class WhatsAppSessionManager {
     try {
       const keys = await listSavedSessionKeys(this.opts.domain, this.opts.authCollection)
       for (const key of keys) {
-        try { await this.start(key) } catch { /* sigue con las demás */ }
+        try { await this.start(key, undefined, { onlyIfLinked: true }) } catch { /* sigue con las demás */ }
       }
     } catch { /* módulo/colección no disponible */ }
   }
@@ -501,7 +555,7 @@ export class WhatsAppSessionManager {
       // Sin socket (caído o recién reiniciado): (re)conectar cada 5 s mientras se espera.
       if (!S.sock && !S.loggedOut && !S.starting && Date.now() - lastKick > 5_000) {
         lastKick = Date.now()
-        void this.start(companyId, userId).catch(() => { /* se reintenta */ })
+        void this.start(companyId, userId, { onlyIfLinked: true }).catch(() => { /* se reintenta */ })
       }
       await sleep(500)
     }
@@ -548,6 +602,29 @@ export class WhatsAppSessionManager {
       S.activeSends = Math.max(0, (S.activeSends ?? 1) - 1)
       S.lastSendAt = Date.now()
     }
+  }
+
+  /**
+   * Registro de conexiones y caídas en Mongo (`wa_events`, se borra solo a los
+   * 14 días) para poder saber POR QUÉ se desconecta: código de WhatsApp,
+   * servidor y hora. Falla en silencio.
+   */
+  private eventsIndexed = false
+  private async logEvent(key: string, type: 'open' | 'close', code?: number, err?: unknown): Promise<void> {
+    const reason = code ? Object.entries(DisconnectReason).find(([, v]) => v === code)?.[0] : undefined
+    if (type === 'close') console.warn(`[whatsapp:${this.opts.channel}] ${key} cerrada: código ${code ?? '—'} ${reason ?? ''} ${err instanceof Error ? err.message : ''}`.trim())
+    try {
+      const col = (await getDb(this.opts.domain)).collection('wa_events')
+      if (!this.eventsIndexed) {
+        this.eventsIndexed = true
+        await col.createIndex({ at: 1 }, { expireAfterSeconds: 14 * 24 * 3600 }).catch(() => {})
+      }
+      await col.insertOne({
+        channel: this.opts.channel, key, type, code: code ?? null, reason: reason ?? null,
+        message: err instanceof Error ? err.message.slice(0, 300) : null,
+        host: this.lease.me.host, at: new Date(),
+      })
+    } catch { /* opcional */ }
   }
 
   /** Cierra la sesión y borra las credenciales de una compañía/usuario (fuerza nuevo QR). */
