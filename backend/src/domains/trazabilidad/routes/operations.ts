@@ -13,6 +13,7 @@ import { toLocationRef, recordMovement } from '../lib/locations.js'
 import { mainDescription, resolveProductCode } from '../lib/product-variant.js'
 import { fieldsFromDescription, findMarkedRow, selectedFields, type SheetColumnsConfig } from '../lib/mark-fields.js'
 import { isAllowedRemoteUrl } from '../lib/safe-url.js'
+import { shareSignature } from '../lib/share-link.js'
 
 /**
  * Lee los lugares configurados y si la función de lugares está habilitada para
@@ -944,6 +945,23 @@ operationsRouter.get('/activity/feed', async (req, res) => {
  * GET /api/operations/:trackingCode
  * Obtiene una operación por su código de tracking.
  */
+/**
+ * GET /:trackingCode/share-link → ruta del enlace público firmado del registro
+ * (`/share/:trackingCode?s=<firma>`), para abrirla en el dominio de Tracer.
+ */
+operationsRouter.get('/:trackingCode/share-link', async (req, res) => {
+  const { trackingCode } = req.params
+  try {
+    const op = await getOperationsCollection().findOne({ trackingCode })
+    if (!op || !sessionCanAccess(req, op.companyId)) { res.status(404).json({ message: 'Operación no encontrada.' }); return }
+    const signature = shareSignature(trackingCode)
+    res.json({ path: `/share/${encodeURIComponent(trackingCode)}?s=${signature}`, signature })
+  } catch (err) {
+    console.error('[operations] Error al generar enlace público:', err)
+    res.status(500).json({ message: 'No se pudo generar el enlace.' })
+  }
+})
+
 operationsRouter.get('/:trackingCode', async (req, res) => {
   const { trackingCode } = req.params
 

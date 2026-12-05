@@ -24,6 +24,7 @@ import { uploadsRouter } from './routes/uploads.js'
 import { whatsappRouter } from './routes/whatsapp.js'
 import { whatsappWebRouter } from './routes/whatsapp-web.js'
 import { adminRouter } from './routes/admin.js'
+import { publicShareRouter } from './routes/public-share.js'
 import { sweepExpiredSessions } from './lib/auth.js'
 import { isWhatsAppWebEnabled, resumeSavedSessions, reconnectDroppedSessions } from './lib/whatsapp-web.js'
 import { runCleanupOldOperations } from './jobs/cleanupOldOperations.js'
@@ -46,6 +47,8 @@ trazabilidadRouter.use(rejectMongoOperators)
 
 // ── Rutas PÚBLICAS (sin token) ──
 trazabilidadRouter.use('/api/auth', authRouter)
+// Enlace público firmado de solo lectura (QA-10).
+trazabilidadRouter.use('/api/public', publicShareRouter)
 
 // ── Rutas PROTEGIDAS (token de sesión válido). enforceSessionTenant: en sesiones
 // verificadas (canje de JWT de turnos) la empresa sale de la sesión, no del body/query.
