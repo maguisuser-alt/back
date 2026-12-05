@@ -78,3 +78,28 @@ npm run typecheck && npm test && npm run build
 Render, con el blueprint `../render.yaml`: un servicio Docker (`Dockerfile`, `NODE_ENV=production`) en el plan Free. Los secretos tienen `sync: false` y se cargan en **Render → Environment**. Hay un segundo servicio de respaldo (`ommex-backend-2ea0`) que usan los frontends si el principal cae. Debe tener **el mismo `JWT_SECRET`** y el mismo código.
 
 `fly.toml` y los comentarios de Fly en el Dockerfile son heredados (legacy). El despliegue real es Render.
+
+## WhatsApp con dos servidores (principal + respaldo)
+
+WhatsApp admite **una** conexión por dispositivo vinculado. Con dos servicios de
+Render que comparten la base, la sesión pasaba de uno a otro (el principal se
+dormía, despliegues, los frontends saltaban al respaldo) y cada cambio era una
+desconexión.
+
+Solución: en el servidor de **respaldo** define
+
+| Variable | Valor |
+|---|---|
+| `WHATSAPP_ROLE` | `relay` |
+| `WHATSAPP_PRIMARY_URL` | `https://ommex-backend.onrender.com` (opcional; es el valor por defecto) |
+
+El respaldo deja de abrir WhatsApp y reenvía al principal todas las rutas
+`/trazabilidad/api/whatsapp-web/*` y `/turnos/api/whatsapp-turnos/*` (estado,
+QR, código, envíos, trabajos). Tampoco reanuda sesiones ni manda recordatorios.
+En el principal **no** se define (si se define por error, se ignora).
+
+Requisitos: el **mismo** `JWT_SECRET` y `AUTH_TOKEN_SECRET` en los dos
+servidores (el principal valida los tokens que reenvía el respaldo).
+
+Diagnóstico: cada conexión y caída queda en la colección `wa_events` (14 días)
+con el código de WhatsApp, el servidor y la hora.

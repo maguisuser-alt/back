@@ -9,3 +9,4 @@
  */
 export * from './auth-mongo.js'
 export * from './session-manager.js'
+export * from './relay.js'

@@ -28,6 +28,7 @@ import QRCode from 'qrcode'
 import pino from 'pino'
 import { getDb, type Domain } from '../core/mongo.js'
 import { useMongoAuthState, listSavedSessionKeys, isLinked } from './auth-mongo.js'
+import { isWhatsAppRelay } from './relay.js'
 import { createLeaseClient, defaultIdentity, LEASE_RENEW_MS, mongoLeaseStore, type LeaseClient } from './session-lease.js'
 
 /** Identidad de este proceso para el permiso de sesión (una por proceso). */
@@ -351,6 +352,8 @@ export class WhatsAppSessionManager {
     if (!this.isEnabled()) throw new Error(this.opts.disabledMessage)
     const key = this.key(companyId, userId)
     const S = this.state(companyId, userId)
+    // Servidor de respaldo en modo reenvío: nunca abre WhatsApp aquí.
+    if (isWhatsAppRelay()) { S.lastError = 'WhatsApp se atiende en el servidor principal.'; return }
     if (S.sock && (S.status === 'open' || S.status === 'connecting' || S.status === 'qr')) return
     if (S.starting) return
     S.starting = true
