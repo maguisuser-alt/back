@@ -7,6 +7,7 @@
  *  - Minutos de tardanza con la hora de la institución, no la del servidor.
  */
 import { createHmac, timingSafeEqual } from 'node:crypto'
+import { getQrSecret } from '../../../core/config.js'
 
 type GroupLike = { docenteUserId?: string; docentes?: Array<{ docenteUserId: string }>; estudianteUserIds?: string[] }
 type SessionLike = { docenteUserId?: string; academicGroupId?: string }
@@ -60,7 +61,7 @@ export function publicUser<T extends Record<string, unknown>>(user: T): Omit<T, 
 // ── QR firmado ────────────────────────────────────────────────────────────
 
 function qrSecret(): string {
-  return process.env.QR_SECRET || process.env.JWT_SECRET || 'ommex-dev-secret'
+  return getQrSecret()
 }
 
 function sign(payloadB64: string, secret: string): string {

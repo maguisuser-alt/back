@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from 'express'
 import { verifyToken } from '../lib/auth.js'
-import { readDatabase } from '../lib/database.js'
+import { isInstitutionActive } from '../lib/company-active-cache.js'
 import type { UserRole } from '../types.js'
 
 // La declaración global `Express.Request.authUser` vive en un único lugar
@@ -42,9 +42,7 @@ export function requireRoot(request: Request, response: Response, next: NextFunc
 
 async function checkCompanyActive(request: Request, response: Response, next: NextFunction) {
   try {
-    const db = await readDatabase()
-    const company = db.companies.find((c) => c.id === request.authUser!.companyId)
-    if (company && company.activa === false) {
+    if (!(await isInstitutionActive(request.authUser!.companyId))) {
       response.status(403).json({ message: 'Tu institución está inactiva. Contacta al administrador.' })
       return
     }

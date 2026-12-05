@@ -1,4 +1,6 @@
 import { Router } from 'express'
+import { getRootCredentials } from '../../../core/config.js'
+import { invalidateInstitutionActive } from '../lib/company-active-cache.js'
 import { academiaModules, getDefaultSettings } from '../lib/access.js'
 import { hashPassword, signToken } from '../lib/auth.js'
 import { deleteCompany } from '../lib/database.js'
@@ -18,19 +20,21 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 // ── Credenciales root ───────────────────────────────────────────────────────
-// TRANSICIÓN: sin ROOT_PASSWORD se usa el valor histórico para no cortar el
-// acceso. Defínela en Render (Environment) y este valor deja de usarse.
-const ROOT_USERNAME = process.env.ROOT_USERNAME ?? 'root'
-const ROOT_PASSWORD = process.env.ROOT_PASSWORD ?? '1192920673J'
-if (!process.env.ROOT_PASSWORD) {
-  console.warn('[academia/root] ROOT_PASSWORD no está definida: se usa la contraseña por defecto del código. Defínela en el servidor.')
-}
+// Se leen de ROOT_USERNAME / ROOT_PASSWORD (Render → Environment) en core/config.ts.
+// Ya no hay contraseña por defecto en el código: sin ROOT_PASSWORD el login root
+// queda deshabilitado (503 ROOT_DISABLED) y se avisa por consola al arrancar.
+getRootCredentials('academia/root')
 
 /** 5 intentos fallidos por IP cada 15 minutos (antes sin límite). */
 const rootAttempts = createAttemptLimiter({ max: 5, windowMs: 15 * 60_000 })
 
 // ── POST /api/root/login ────────────────────────────────────────────────────
 rootRouter.post('/login', (request, response) => {
+  const rootCredentials = getRootCredentials('academia/root')
+  if (!rootCredentials) {
+    response.status(503).json({ code: 'ROOT_DISABLED', message: 'El acceso root está deshabilitado: falta configurar ROOT_PASSWORD en el servidor.' })
+    return
+  }
   const { username, password } = request.body as { username?: string; password?: string }
   if (!username || !password) {
     response.status(400).json({ message: 'Usuario y contraseña son requeridos.' })
@@ -42,7 +46,7 @@ rootRouter.post('/login', (request, response) => {
     response.status(429).json({ message: `Demasiados intentos. Espera ${Math.ceil(wait / 60_000)} minuto(s).` })
     return
   }
-  if (!safeEqual(username, ROOT_USERNAME) || !safeEqual(password, ROOT_PASSWORD)) {
+  if (!safeEqual(username, rootCredentials.username) || !safeEqual(password, rootCredentials.password)) {
     rootAttempts.fail(ipKey, Date.now())
     response.status(401).json({ message: 'Credenciales root inválidas.' })
     return
@@ -133,6 +137,7 @@ rootRouter.patch('/companies/:companyId', async (request, response) => {
   }
   const companiesCol = await getCompaniesCollection()
   const result = await companiesCol.updateOne({ id: companyId }, { $set: { activa } })
+  invalidateInstitutionActive(companyId)
   if (result.matchedCount === 0) {
     response.status(404).json({ message: 'Institución no encontrada.' })
     return

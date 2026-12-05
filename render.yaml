@@ -45,12 +45,19 @@ services:
         sync: false
 
       # ── Acceso root (panel de administración global) ──
-      # Define ambas en Render → Environment. Si ROOT_PASSWORD falta, el backend
-      # usa la contraseña histórica del código (hay que rotarla).
+      # Define ambas en Render → Environment. Si ROOT_PASSWORD falta, el login
+      # root queda DESHABILITADO (503 ROOT_DISABLED); ya no hay contraseña en el código.
+      # JWT_SECRET es OBLIGATORIA en producción: sin ella el servidor no arranca.
       - key: ROOT_USERNAME
         sync: false
       - key: ROOT_PASSWORD
         sync: false
+
+      # ── Login de Tracer (migración en 2 pasos, ver backend/docs/PASO-2-seguridad.md) ──
+      # true = sigue aceptando POST /trazabilidad/api/auth/session sin credenciales.
+      # Paso 2: cambiar a "false" cuando el log "sesión legacy" esté en 0.
+      - key: TRAZABILIDAD_LEGACY_SESSION
+        value: "true"
 
       # ── WhatsApp (Baileys). Requiere proceso siempre activo. ──
       - key: ENABLE_WHATSAPP_TURNOS

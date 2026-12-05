@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { Router } from 'express'
+import { getRootCredentials } from '../../../core/config.js'
 import { hashPassword, signToken } from '../lib/auth.js'
 import { deleteCompany } from '../lib/database.js'
 import { getCompaniesCollection, getUsersCollection, getDb } from '../lib/mongodb.js'
@@ -34,14 +35,10 @@ const KNOWN_MODULES = new Set<string>([
 ])
 
 // ── Credenciales root ───────────────────────────────────────────────────────
-// Se leen de ROOT_USERNAME / ROOT_PASSWORD (Render → Environment).
-// TRANSICIÓN: si ROOT_PASSWORD no está definida se usa el valor histórico para no
-// cortar el acceso; en cuanto la definas, el valor del código deja de usarse.
-const ROOT_USERNAME = process.env.ROOT_USERNAME || 'root'
-const ROOT_PASSWORD = process.env.ROOT_PASSWORD || '1192920673J'
-if (!process.env.ROOT_PASSWORD) {
-  console.warn('[turnos/root] ROOT_PASSWORD no está definida: se usa la contraseña histórica del código. Defínela en Render y rótala.')
-}
+// Se leen de ROOT_USERNAME / ROOT_PASSWORD (Render → Environment) en core/config.ts.
+// Ya no hay contraseña por defecto en el código: sin ROOT_PASSWORD el login root
+// queda deshabilitado (503 ROOT_DISABLED) y se avisa por consola al arrancar.
+getRootCredentials('turnos/root')
 
 /** Comparación en tiempo constante para no filtrar información por tiempos de respuesta. */
 function safeEqual(a: string, b: string): boolean {
@@ -52,6 +49,11 @@ function safeEqual(a: string, b: string): boolean {
 
 // ── POST /api/root/login ────────────────────────────────────────────────────
 rootRouter.post('/login', (request, response) => {
+  const rootCredentials = getRootCredentials('turnos/root')
+  if (!rootCredentials) {
+    response.status(503).json({ code: 'ROOT_DISABLED', message: 'El acceso root está deshabilitado: falta configurar ROOT_PASSWORD en el servidor.' })
+    return
+  }
   const { username, password } = request.body as { username?: string; password?: string }
 
   if (!username || !password) {
@@ -59,7 +61,7 @@ rootRouter.post('/login', (request, response) => {
     return
   }
 
-  if (!safeEqual(username, ROOT_USERNAME) || !safeEqual(password, ROOT_PASSWORD)) {
+  if (!safeEqual(username, rootCredentials.username) || !safeEqual(password, rootCredentials.password)) {
     response.status(401).json({ message: 'Credenciales root inválidas.' })
     return
   }
