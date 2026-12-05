@@ -135,10 +135,11 @@ describe('computeHours', () => {
     assert.equal(r.subtotal, 80000)
   })
 
-  it('domingo con recargo 75%: 8 h × 10000 × 1.75 = 140000', () => {
+  it('domingo con recargo legal 80% (marzo 2026, Ley 2466): 8 h × 10000 × 1.8 = 144000', () => {
     const r = computeHours({ fecha: '2026-03-08', valorHora: 10000, checkIn: bog('2026-03-08', '08:00'), checkOut: bog('2026-03-08', '16:00') })
-    assert.equal(r.subtotalDominical, 140000)
-    assert.equal(r.subtotal, 140000)
+    assert.equal(r.recargoDominical, 80)
+    assert.equal(r.subtotalDominical, 144000)
+    assert.equal(r.subtotal, 144000)
   })
 
   it('festivo con recargo 100%: 8 h × 10000 × 2 = 160000', () => {

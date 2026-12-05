@@ -64,7 +64,7 @@ export function getDefaultSettings(tipo: CompanyType): CompanySettings {
     ...base,
     billingRateDefault: undefined,
     recargoNocturno: 35,
-    recargoDominical: 75,
+    // recargoDominical no se fija: sin valor se aplica el legal vigente por fecha (Ley 2466 de 2025).
     recargoFestivo: 100,
     jornadaOrdinaria: 8,
     permitirTeletrabajo: false,

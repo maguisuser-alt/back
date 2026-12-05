@@ -346,7 +346,6 @@ export async function registerHorasTurno(params: {
   nocturnoFinHora?: number
 }) {
   const { turn, userName, cargo, locationNombre, valorHora, confirmadoPor } = params
-  const recargoDominical = params.recargoDominical ?? 75
   const recargoFestivo = params.recargoFestivo ?? 100
   const recargoNocturno = params.recargoNocturno ?? 35
   const jornadaOrdinaria = params.jornadaOrdinaria ?? 8
@@ -359,11 +358,12 @@ export async function registerHorasTurno(params: {
   const {
     diaSemana, esDominical, esFestivo,
     horasTrabajadas, horasOrdinarias, horasDominicales, horasFestivas,
-    horasNocturnas, horasExtra,
+    horasNocturnas, horasExtra, recargoDominical,
     subtotalOrdinario, subtotalDominical, subtotalFestivo, subtotalNocturno, subtotal,
   } = computeHours({
     fecha: turn.fecha, checkIn, checkOut, valorHora,
-    recargoDominical, recargoFestivo, recargoNocturno, jornadaOrdinaria, timezone,
+    // Sin valor configurado, computeHours aplica el recargo dominical legal de la fecha.
+    recargoDominical: params.recargoDominical, recargoFestivo, recargoNocturno, jornadaOrdinaria, timezone,
     nocturnoInicioHora: params.nocturnoInicioHora, nocturnoFinHora: params.nocturnoFinHora,
   })
 

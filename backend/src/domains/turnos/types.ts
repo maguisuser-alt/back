@@ -501,7 +501,7 @@ export type CompanySettings = {
   // ── Empresa ──────────────────────────────────────────────
   billingRateDefault?: number          // Tarifa hora por defecto
   recargoNocturno?: number             // % recargo nocturno (default 35)
-  recargoDominical?: number            // % recargo dominical (default 75)
+  recargoDominical?: number            // % recargo dominical (default: legal por fecha, Ley 2466: 80/90/100)
   recargoFestivo?: number              // % recargo festivo (default 100)
   jornadaOrdinaria?: number            // Horas jornada ordinaria (default 8)
   permitirTeletrabajo?: boolean        // Habilita fichaje remoto
@@ -765,7 +765,7 @@ export type HorasTurnoRecord = {
   subtotalNocturno?: number            // Recargo nocturno: horasNocturnas × valorHora × recargoNocturno/100
   metodoSalida?: 'webauthn' | 'pin' | 'auto'
   valorHora?: number                   // Tarifa hora ordinaria
-  recargoDominical?: number            // % recargo dominical (default 75%)
+  recargoDominical?: number            // % recargo dominical aplicado
   recargoFestivo?: number              // % recargo festivo (default 100%)
   subtotalOrdinario?: number           // horasOrdinarias × valorHora
   subtotalDominical?: number           // horasDominicales × valorHora × (1 + recargoDominical/100)

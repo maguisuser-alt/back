@@ -3,14 +3,9 @@
  * Lo usa `registerHorasTurno`; vive aparte para poder probarse de forma aislada.
  */
 import { nightHoursBetween } from './geo.js'
+import { esFestivoColombia, recargoDominicalLegal } from './festivos.js'
 
-/** Festivos de Colombia. OJO: solo está cargado 2026; otros años no detectan festivos. */
-export const FESTIVOS_COLOMBIA = new Set([
-  '2026-01-01', '2026-01-12', '2026-03-23', '2026-04-02', '2026-04-03',
-  '2026-05-01', '2026-05-18', '2026-06-08', '2026-06-15', '2026-06-29',
-  '2026-07-20', '2026-08-07', '2026-08-17', '2026-10-12', '2026-11-02',
-  '2026-11-16', '2026-12-08', '2026-12-25',
-])
+export { esFestivoColombia, festivosColombia, recargoDominicalLegal, RECARGO_DOMINICAL_VIGENCIAS } from './festivos.js'
 
 const DIAS = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado']
 
@@ -28,6 +23,7 @@ export type ComputeHoursParams = {
   /** ISO de la salida; sin salida no hay horas. */
   checkOut?: string
   valorHora?: number
+  /** % configurado por la empresa; si falta se usa el legal vigente en `fecha` (Ley 2466 de 2025). */
   recargoDominical?: number
   recargoFestivo?: number
   recargoNocturno?: number
@@ -38,7 +34,7 @@ export type ComputeHoursParams = {
 }
 
 export function computeHours(p: ComputeHoursParams) {
-  const recargoDominical = p.recargoDominical ?? 75
+  const recargoDominical = p.recargoDominical ?? recargoDominicalLegal(p.fecha)
   const recargoFestivo = p.recargoFestivo ?? 100
   const recargoNocturno = p.recargoNocturno ?? 35
   const jornadaOrdinaria = p.jornadaOrdinaria ?? 8
@@ -53,7 +49,7 @@ export function computeHours(p: ComputeHoursParams) {
 
   const diaSemana = getDiaSemana(p.fecha)
   const esDominical = diaSemana === 'domingo'
-  const esFestivo = FESTIVOS_COLOMBIA.has(p.fecha)
+  const esFestivo = esFestivoColombia(p.fecha)
 
   // Festivo tiene prioridad sobre dominical; ambos excluyen "ordinarias"
   let horasOrdinarias = 0, horasDominicales = 0, horasFestivas = 0
