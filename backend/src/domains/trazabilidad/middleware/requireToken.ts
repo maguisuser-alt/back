@@ -19,6 +19,23 @@ declare global {
   }
 }
 
+/**
+ * Peticiones autenticadas con un JWT root REAL (turnos/academia, verificado con
+ * JWT_SECRET). Es la única forma válida de ser root aquí: antes bastaba con que
+ * el token de trazabilidad dijera `sid: 'root-session'`, y ese token lo puede
+ * fabricar quien conozca AUTH_TOKEN_SECRET. La marca vive en memoria del
+ * servidor (no en el token), así que el cliente no la puede falsificar.
+ */
+const jwtRootRequests = new WeakSet<object>()
+
+/** true si la petición se autenticó con un JWT root de turnos o academia. */
+export function isJwtRoot(req: Request): boolean {
+  return jwtRootRequests.has(req)
+}
+
+/** sessionId reservado de la sesión sintética de root (nunca válido dentro de un token de trazabilidad). */
+const ROOT_SESSION_ID = 'root-session'
+
 function extractToken(req: Request): string | undefined {
   const header = req.headers.authorization
   if (header && header.startsWith('Bearer ')) return header.slice('Bearer '.length).trim()
@@ -36,6 +53,12 @@ export function requireToken(req: Request, res: Response, next: NextFunction): v
 
   if (result.ok) {
     const s = result.session!
+    // Ningún token legítimo de trazabilidad usa el id reservado de root: si lo
+    // trae, fue fabricado. Se rechaza.
+    if (s.sessionId === ROOT_SESSION_ID) {
+      res.status(401).json({ message: 'No autorizado. Token inválido o ausente.', code: 'TOKEN_INVALID' })
+      return
+    }
     req.session = { sessionId: s.sessionId, companyId: s.companyId, user: s.user, role: s.role, verified: s.verified === true }
     next()
     return
@@ -52,11 +75,12 @@ export function requireToken(req: Request, res: Response, next: NextFunction): v
       if (academiaUser && academiaUser.role === 'root') {
         // Inyectamos una sesión sintética de root para trazabilidad.
         req.session = {
-          sessionId: 'root-session',
+          sessionId: ROOT_SESSION_ID,
           companyId: req.body?.companyId || (req.query?.companyId as string) || 'root',
           user: academiaUser.userId || 'root',
           role: 'root'
         }
+        jwtRootRequests.add(req)
         next()
         return
       }

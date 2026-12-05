@@ -5,6 +5,7 @@ import {
   FEATURE_KEYS, DEFAULT_OPERATION_TYPES_LIMIT, TURNOS_API_URL,
   readAllowed, type FeatureKey,
 } from '../lib/features.js'
+import { isJwtRoot } from '../middleware/requireToken.js'
 
 export const settingsRouter = Router()
 
@@ -500,10 +501,10 @@ settingsRouter.put('/features', async (req, res) => {
   const companyId = (body.companyId as string)?.trim()
   if (!companyId) { res.status(400).json({ message: 'companyId es requerido.' }); return }
   try {
-    // Por HTTP solo cuenta como root un token root con firma verificada
-    // (sesión sintética 'root-session' de requireToken). El rol de una sesión
-    // normal de trazabilidad lo envía el cliente, así que no basta `source:'root'`.
-    const isRoot = req.session?.sessionId === 'root-session' && req.session.role === 'root'
+    // Por HTTP solo cuenta como root un JWT root REAL (turnos/academia): la
+    // marca la pone requireToken en el servidor. El rol o el sessionId que trae
+    // un token de trazabilidad no bastan (se pueden fabricar con su secreto).
+    const isRoot = isJwtRoot(req)
     const $set = await applyFeaturesUpdate({ ...body, companyId }, isRoot)
     res.json({ message: 'Funciones actualizadas.', ...$set })
   } catch (err) {

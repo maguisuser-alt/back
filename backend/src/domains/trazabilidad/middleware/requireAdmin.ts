@@ -9,7 +9,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { NextFunction, Request, Response } from 'express'
 import { getAdminToken } from '../../../core/config.js'
-import { requireToken } from './requireToken.js'
+import { isJwtRoot, requireToken } from './requireToken.js'
 
 function safeEqual(a: string, b: string): boolean {
   const ha = createHash('sha256').update(a).digest()
@@ -31,9 +31,10 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
   if (adminToken && presented && safeEqual(presented, adminToken)) { next(); return }
 
   const deny = () => { res.status(403).json({ message: 'Acceso denegado. Se requiere root o ADMIN_TOKEN.', code: 'ADMIN_REQUIRED' }) }
-  // Reutiliza requireToken (que responde 401 si el token no es válido) y exige root verificado.
+  // Reutiliza requireToken (que responde 401 si el token no es válido) y exige
+  // un JWT root REAL: la marca la pone requireToken en el servidor, no el token.
   requireToken(req, res, () => {
-    if (req.session?.sessionId === 'root-session' && req.session.role === 'root') { next(); return }
+    if (isJwtRoot(req)) { next(); return }
     deny()
   })
 }
