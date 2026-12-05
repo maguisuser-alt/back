@@ -2,7 +2,7 @@
   "name": "ommex-backend",
   "version": "1.0.0",
   "private": true,
-  "description": "Backend unificado Ommex (dominios turnos y trazabilidad) con una única capa de acceso a MongoDB",
+  "description": "Backend unificado Ommex (dominios turnos, trazabilidad y academia) con una única capa de acceso a MongoDB",
   "type": "module",
   "main": "dist/server.js",
   "scripts": {
