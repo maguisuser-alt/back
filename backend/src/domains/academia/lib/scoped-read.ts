@@ -9,9 +9,10 @@
  * que hace `$set` del objeto completo y, como el cliente de Mongo no usa
  * `ignoreUndefined`, escribiría `null` en los campos que no se leyeron.
  */
-import type { AcademicGroup, ClassSession, Company, StudentAttendance, User } from '../types.js'
+import type { AcademicGroup, AsistenciaAlerta, ClassSession, Company, StudentAttendance, User } from '../types.js'
 import {
   getAcademicGroupsCollection,
+  getAsistenciaAlertasCollection,
   getClassSessionsCollection,
   getCompaniesCollection,
   getStudentAttendancesCollection,
@@ -97,4 +98,11 @@ export async function recentStudentAttendances(companyId: string, estudianteUser
 /** companyId de quien llama: el del usuario leído, o el del token (igual que hoy). */
 export function companyOf(user: { companyId?: string } | null | undefined, tokenCompanyId: string): string {
   return user?.companyId || tokenCompanyId
+}
+
+/** Alerta de faltas consecutivas abierta (no resuelta) de un alumno, la más reciente. */
+export async function findOpenStreakAlert(companyId: string, usuarioAfectadoId: string): Promise<AsistenciaAlerta | null> {
+  const col = await getAsistenciaAlertasCollection()
+  return (await col.find({ companyId, usuarioAfectadoId, tipo: 'faltas_consecutivas', resuelta: { $ne: true } }, { projection: { _id: 0 } })
+    .sort({ createdAt: -1 }).limit(1).next()) as AsistenciaAlerta | null
 }

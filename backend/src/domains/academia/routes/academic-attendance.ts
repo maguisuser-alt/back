@@ -18,10 +18,18 @@ import {
   validarQrTokenSesion,
 } from '../lib/database.js'
 import { registerFace, verifyFace } from '../lib/face-recognition.js'
-import { canViewStudent, isTeacherOfGroup } from '../lib/security.js'
+import { canViewStudent, isTeacherOfGroup, isTeacherOfSession } from '../lib/security.js'
 import { checkWithinLocation, todayInTimezone } from '../lib/geo.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
-import { readLocalUser } from '../lib/database.js'
+import { readLocalUser, updateAsistenciaAlerta, updateClassSession } from '../lib/database.js'
+import {
+  companyOf, findCompany, findGroup, findOpenStreakAlert, findSession, findUserLite, listSessionAttendances,
+  listUsersLite, recentStudentAttendances, type UserLite,
+} from '../lib/scoped-read.js'
+import {
+  calcularResumenSesion, ESTADOS_VALIDOS, parseClientSavedAt, resolverConfirmacion, type MotivoOmision,
+} from '../lib/attendance-confirm.js'
+import { decidirAlerta, mensajeAlerta, nivelAlerta, rachaAusencias } from '../lib/attendance-alerts.js'
 import type {
   AsistenciaAlerta,
   AsistenciaEstado,
@@ -29,6 +37,7 @@ import type {
   IngresoValidacion,
   Justificacion,
   LivenessChallenge,
+  StudentAttendance,
 } from '../types.js'
 
 export const academicAttendanceRouter = Router()
@@ -46,40 +55,6 @@ function calcularEstadoAsistenciaPorTardanza(minutosTardanza: number, maxTardanz
   if (minutosTardanza === 0) return 'presente'
   if (maxTardanzaSinFalta > 0 && minutosTardanza <= maxTardanzaSinFalta) return 'tardanza'
   return 'tardanza'
-}
-
-async function generarAlertaFaltasConsecutivas(
-  db: Awaited<ReturnType<typeof readDatabase>>,
-  companyId: string,
-  usuarioAfectadoId: string,
-  tipo: 'estudiante' | 'docente',
-  alertaFaltasConsecutivas: number,
-) {
-  const attendances = (tipo === 'estudiante' ? db.studentAttendances : db.instructorAttendances)
-    .filter((a) => (a as any).companyId === companyId && (tipo === 'estudiante' ? (a as any).estudianteUserId : (a as any).docenteUserId) === usuarioAfectadoId)
-    .sort((a, b) => b.fecha.localeCompare(a.fecha))
-
-  let faltasConsecutivas = 0
-  for (const a of attendances) {
-    if ((a as any).estado === 'ausente') faltasConsecutivas++
-    else break
-  }
-
-  if (faltasConsecutivas >= alertaFaltasConsecutivas) {
-    const u = db.users.find((x) => x.id === usuarioAfectadoId)
-    await createAsistenciaAlerta({
-      companyId,
-      tipo: 'faltas_consecutivas',
-      nivel: faltasConsecutivas >= alertaFaltasConsecutivas + 2 ? 'critical' : 'warning',
-      usuarioAfectadoId,
-      usuarioAfectadoNombre: u?.nombreCompleto ?? '',
-      usuarioAfectadoRole: tipo,
-      mensaje: `${u?.nombreCompleto ?? 'Usuario'} tiene ${faltasConsecutivas} faltas consecutivas.`,
-      detalles: { faltasConsecutivas, alertaFaltasConsecutivas },
-      leida: false,
-      createdAt: new Date().toISOString(),
-    })
-  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -412,7 +387,6 @@ academicAttendanceRouter.post('/instructor/confirmar', requireRole(['docente', '
       horaLlegada: ahora,
     }
     session.updatedAt = ahora
-    const { updateClassSession } = await import('../lib/database.js')
     await updateClassSession(session)
   }
 
@@ -449,10 +423,19 @@ academicAttendanceRouter.patch('/instructor/:attendanceId/confirmacion-superviso
 // CONFIRMACIÓN DOCENTE DE ASISTENCIAS DE ESTUDIANTES (requerida para oficializar)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** POST /academic-attendance/docente/confirmar-estudiantes — Docente confirma lista de asistencia */
+/**
+ * POST /academic-attendance/docente/confirmar-estudiantes — Docente confirma lista de asistencia.
+ * Body: { sessionId, clientSavedAt?, confirmaciones: [{ estudianteUserId, estado?, marcarAsistencia?, observaciones? }] }
+ * Respuesta: { success, confirmados, resultados, session, resumen, omitidos }
+ *
+ * A1: docentes secundarios pueden guardar; una excusa aprobada no se pierde; una cola
+ * offline vieja no pisa un guardado posterior; el resumen se calcula DESPUÉS de escribir;
+ * alertas sin duplicados y sin releer toda la base por cada ausente (B1).
+ */
 academicAttendanceRouter.post('/docente/confirmar-estudiantes', requireRole(['docente', 'admin']), async (req, res) => {
-  const { sessionId, confirmaciones } = req.body as {
+  const { sessionId, confirmaciones, clientSavedAt } = req.body as {
     sessionId?: string
+    clientSavedAt?: string
     confirmaciones?: Array<{
       estudianteUserId: string
       estado?: AsistenciaEstado
@@ -464,38 +447,55 @@ academicAttendanceRouter.post('/docente/confirmar-estudiantes', requireRole(['do
     return res.status(400).json({ message: 'sessionId y confirmaciones[] son requeridos.' })
   }
 
-  const db = await readDatabase()
-  const docente = db.users.find((u) => u.id === req.authUser!.userId)
+  const docente = await findUserLite(req.authUser!.userId)
   if (!docente) return res.status(404).json({ message: 'Usuario no encontrado.' })
-  const companyId = docente.companyId || req.authUser!.companyId
+  const companyId = companyOf(docente, req.authUser!.companyId)
 
-  const session = db.classSessions.find((s) => s.id === sessionId && s.companyId === companyId)
+  const session = await findSession(String(sessionId), companyId)
   if (!session) return res.status(404).json({ message: 'Sesión no encontrada.' })
-  if (docente.role === 'docente' && session.docenteUserId !== docente.id) {
-    return res.status(403).json({ message: 'No eres el docente de esta sesión.' })
+  const grupo = await findGroup(session.academicGroupId, companyId)
+  if (docente.role === 'docente' && !isTeacherOfSession(session, grupo, docente.id)) {
+    return res.status(403).json({ message: 'No eres docente de esta sesión.' })
   }
 
-  const grupo = db.academicGroups.find((g) => g.id === session.academicGroupId)
-  const company = db.companies.find((c) => c.id === companyId)
-  const alertaFaltas = company?.settings.alertaFaltasConsecutivas ?? 3
+  const company = await findCompany(companyId)
+  const umbral = company?.settings?.alertaFaltasConsecutivas ?? 3
+  const ahoraMs = Date.now()
+  const ahora = new Date(ahoraMs).toISOString()
+  const clientMs = parseClientSavedAt(clientSavedAt, ahoraMs)
+  // Marca de tiempo de la decisión: la del cliente (cola offline) o la del servidor.
+  const marca = clientMs !== null ? new Date(Math.min(clientMs, ahoraMs)).toISOString() : ahora
 
-  const resultados: any[] = []
-  const ahora = new Date().toISOString()
+  const existentes = new Map((await listSessionAttendances(companyId, session.id)).map((a) => [a.estudianteUserId, a]))
+  const idsPedidos = confirmaciones.map((c) => String(c?.estudianteUserId ?? '')).filter(Boolean)
+  const alumnos = new Map((await listUsersLite(companyId, idsPedidos)).map((u) => [u.id, u]))
+
+  const resultados: StudentAttendance[] = []
+  const omitidos: Array<{ estudianteUserId: string; motivo: MotivoOmision }> = []
+  const ausentes: UserLite[] = []
 
   for (const c of confirmaciones) {
-    const estudiante = db.users.find((u) => u.id === c.estudianteUserId && u.companyId === companyId)
+    const estudiante = alumnos.get(String(c?.estudianteUserId ?? ''))
     if (!estudiante) continue
-    if (grupo && !grupo.estudianteUserIds.includes(estudiante.id)) continue
-
-    let att = db.studentAttendances.find((a) => a.sessionId === sessionId && a.estudianteUserId === estudiante.id)
-    const estadoFinal: AsistenciaEstado = (c.estado && ['presente', 'ausente', 'tardanza', 'justificado', 'excusa_pendiente'].includes(c.estado))
+    if (grupo && !grupo.estudianteUserIds.includes(estudiante.id)) {
+      omitidos.push({ estudianteUserId: estudiante.id, motivo: 'no_pertenece_al_grupo' })
+      continue
+    }
+    const estadoFinal: AsistenciaEstado = (c.estado && ESTADOS_VALIDOS.includes(c.estado))
       ? c.estado
       : (c.marcarAsistencia ? 'presente' : 'ausente')
+
+    let att = existentes.get(estudiante.id)
+    const decision = resolverConfirmacion(att, estadoFinal, clientMs)
+    if (decision.accion === 'omitir') {
+      omitidos.push({ estudianteUserId: estudiante.id, motivo: decision.motivo })
+      continue
+    }
 
     if (!att) {
       att = await createStudentAttendance({
         companyId,
-        sessionId,
+        sessionId: session.id,
         academicGroupId: session.academicGroupId,
         subjectId: session.subjectId,
         fecha: session.fecha,
@@ -504,46 +504,79 @@ academicAttendanceRouter.post('/docente/confirmar-estudiantes', requireRole(['do
         estado: estadoFinal,
         metodo: 'manual_docente',
         confirmadoPorDocente: true,
-        confirmadoPorDocenteA: ahora,
+        confirmadoPorDocenteA: marca,
         docenteValidadorId: docente.id,
-        observaciones: c.observaciones,
+        ...(c.observaciones ? { observaciones: String(c.observaciones).slice(0, 500) } : {}),
         createdAt: ahora,
         updatedAt: ahora,
       })
     } else {
       att.estado = estadoFinal
       att.confirmadoPorDocente = true
-      att.confirmadoPorDocenteA = ahora
+      att.confirmadoPorDocenteA = marca
       att.docenteValidadorId = docente.id
-      if (c.observaciones !== undefined) att.observaciones = c.observaciones
+      if (c.observaciones !== undefined) att.observaciones = String(c.observaciones ?? '').slice(0, 500)
       att.updatedAt = ahora
       await updateStudentAttendance(att)
     }
     resultados.push(att)
+    if (estadoFinal === 'ausente') ausentes.push(estudiante)
+  }
 
-    // Generar alerta si es ausente
-    if (estadoFinal === 'ausente') {
-      await generarAlertaFaltasConsecutivas(await readDatabase(), companyId, estudiante.id, 'estudiante', alertaFaltas)
+  // Alertas: una lectura acotada por ausente (antes: un snapshot completo por ausente).
+  for (const est of ausentes) {
+    try {
+      const recientes = await recentStudentAttendances(companyId, est.id, umbral + 3)
+      const racha = rachaAusencias(recientes)
+      const abierta = await findOpenStreakAlert(companyId, est.id)
+      const accion = decidirAlerta(racha, umbral, abierta)
+      if (accion === 'nada') continue
+      const detalles = { faltasConsecutivas: racha, alertaFaltasConsecutivas: umbral, ultimaFecha: session.fecha }
+      if (accion === 'crear') {
+        await createAsistenciaAlerta({
+          companyId,
+          tipo: 'faltas_consecutivas',
+          nivel: nivelAlerta(racha, umbral),
+          usuarioAfectadoId: est.id,
+          usuarioAfectadoNombre: est.nombreCompleto,
+          usuarioAfectadoRole: 'estudiante',
+          academicGroupId: session.academicGroupId,
+          subjectId: session.subjectId,
+          ...(session.subjectNombre ? { subjectNombre: session.subjectNombre } : {}),
+          sessionId: session.id,
+          mensaje: mensajeAlerta(est.nombreCompleto, racha),
+          detalles,
+          leida: false,
+          createdAt: ahora,
+        })
+      } else if (abierta) {
+        const subio = racha > Number(abierta.detalles?.faltasConsecutivas ?? 0)
+        await updateAsistenciaAlerta({
+          ...abierta,
+          nivel: nivelAlerta(racha, umbral),
+          mensaje: mensajeAlerta(est.nombreCompleto, racha),
+          detalles: { ...(abierta.detalles ?? {}), ...detalles },
+          academicGroupId: session.academicGroupId,
+          subjectId: session.subjectId,
+          ...(session.subjectNombre ? { subjectNombre: session.subjectNombre } : {}),
+          sessionId: session.id,
+          leida: subio ? false : abierta.leida,
+        })
+      }
+    } catch (err) {
+      // La alerta no debe impedir guardar la lista.
+      console.warn('[academia] No se pudo calcular la alerta de faltas:', err instanceof Error ? err.message : err)
     }
   }
 
-  // Actualizar resumen de la sesión
-  const todas = db.studentAttendances.filter((a) => a.sessionId === sessionId && a.companyId === companyId)
-  session.asistenciaResumen = {
-    totalEstudiantes: grupo?.estudianteUserIds.length ?? 0,
-    presentes: todas.filter((a) => a.estado === 'presente').length,
-    ausentes: todas.filter((a) => a.estado === 'ausente').length,
-    tardanzas: todas.filter((a) => a.estado === 'tardanza').length,
-    justificados: todas.filter((a) => a.estado === 'justificado').length,
-    porcentajeConfirmado: grupo?.estudianteUserIds.length
-      ? Math.round((todas.filter((a) => a.confirmadoPorDocente).length / grupo.estudianteUserIds.length) * 100)
-      : 0,
-  }
+  // Resumen DESPUÉS de escribir (antes usaba el snapshot previo y quedaba en 0).
+  const todas = await listSessionAttendances(companyId, session.id)
+  const resumen = calcularResumenSesion(todas, grupo?.estudianteUserIds ?? [])
+  session.asistenciaResumen = resumen
   session.updatedAt = ahora
-  const { updateClassSession } = await import('../lib/database.js')
   await updateClassSession(session)
 
-  res.json({ success: true, confirmados: resultados.length, resultados, session })
+  res.json({ success: true, confirmados: resultados.length, resultados, session, resumen, omitidos })
 })
 
 /** PATCH /academic-attendance/student/:attendanceId/validar-ingreso — Admin/supervisor valida el ingreso */
@@ -778,7 +811,6 @@ academicAttendanceRouter.patch('/alertas/:id', async (req, res) => {
     alerta.resueltaPor = currentUser?.id
     alerta.resueltaA = new Date().toISOString()
   }
-  const { updateAsistenciaAlerta } = await import('../lib/database.js')
   await updateAsistenciaAlerta(alerta)
   res.json(alerta)
 })
