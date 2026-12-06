@@ -67,14 +67,25 @@ export function normalizeUserBiometricProfile(user: User) {
 
 // ── readDatabase / writeDatabase ─────────────────────────────────────────────
 
+/**
+ * B1 — Proyección de `users` en el snapshot: sin perfiles faciales.
+ * Es seguro porque (a) las únicas lecturas de esos campos usan `readLocalUser()`
+ * (documento completo) y (b) `updateUser()` hace `$set` solo de las claves
+ * presentes: una clave AUSENTE no se toca. `biometric` NO se proyecta porque
+ * `updateUser()` siempre la incluye y, sin `ignoreUndefined`, quedaría en null.
+ */
+export const SNAPSHOT_USER_PROJECTION = { _id: 0, faceProfile: 0, faceDescriptor: 0 } as const
+
 export async function readDatabase(): Promise<DatabaseSchema> {
+  const timing = process.env.ACADEMIA_DB_TIMING === '1'
+  const t0 = timing ? Date.now() : 0
   const [
     companies, users, locations, userInvitations,
     subjects, academicCourses, academicGroups, classSessions, studentAttendances,
-    instructorAttendances, justificaciones, academicEvents, asistenciaAlertas, faceVerificationLogs,
+    instructorAttendances, justificaciones, academicEvents, asistenciaAlertas,
   ] = await Promise.all([
     getCompaniesCollection().then((c) => c.find().project({ _id: 0 }).toArray()),
-    getUsersCollection().then((c) => c.find().project({ _id: 0 }).toArray()),
+    getUsersCollection().then((c) => c.find().project(SNAPSHOT_USER_PROJECTION).toArray()),
     getLocationsCollection().then((c) => c.find().project({ _id: 0 }).toArray()),
     getUserInvitationsCollection().then((c) => c.find().project({ _id: 0 }).toArray()),
     getSubjectsCollection().then((c) => c.find().project({ _id: 0 }).toArray()),
@@ -86,8 +97,15 @@ export async function readDatabase(): Promise<DatabaseSchema> {
     getJustificacionesCollection().then((c) => c.find().project({ _id: 0 }).toArray()),
     getAcademicEventsCollection().then((c) => c.find().project({ _id: 0 }).toArray()),
     getAsistenciaAlertasCollection().then((c) => c.find().project({ _id: 0 }).toArray()),
-    getFaceVerificationLogsCollection().then((c) => c.find().project({ _id: 0 }).toArray()),
   ])
+  // B1: faceVerificationLogs crece sin límite y ningún handler lo lee del snapshot
+  // (solo se escribe con createFaceVerificationLog). Ya no se carga.
+  const faceVerificationLogs: FaceVerificationLog[] = []
+
+  if (timing) {
+    const counts = { companies: companies.length, users: users.length, locations: locations.length, userInvitations: userInvitations.length, subjects: subjects.length, academicCourses: academicCourses.length, academicGroups: academicGroups.length, classSessions: classSessions.length, studentAttendances: studentAttendances.length, instructorAttendances: instructorAttendances.length, justificaciones: justificaciones.length, academicEvents: academicEvents.length, asistenciaAlertas: asistenciaAlertas.length }
+    console.log(`[academia][readDatabase] ${Date.now() - t0} ms`, JSON.stringify(counts))
+  }
 
   return {
     companies, users, locations, userInvitations,
