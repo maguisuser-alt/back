@@ -9,13 +9,15 @@
  * que hace `$set` del objeto completo y, como el cliente de Mongo no usa
  * `ignoreUndefined`, escribiría `null` en los campos que no se leyeron.
  */
-import type { AcademicGroup, AsistenciaAlerta, ClassSession, Company, InstructorAttendance, StudentAttendance, User } from '../types.js'
+import type { AcademicGroup, AsistenciaAlerta, ClassSession, Company, InstructorAttendance, Justificacion, StudentAttendance, Subject, User } from '../types.js'
 import {
   getAcademicGroupsCollection,
   getAsistenciaAlertasCollection,
   getClassSessionsCollection,
   getCompaniesCollection,
   getInstructorAttendancesCollection,
+  getJustificacionesCollection,
+  getSubjectsCollection,
   getStudentAttendancesCollection,
   getUsersCollection,
 } from './mongodb.js'
@@ -111,4 +113,49 @@ export async function findOpenStreakAlert(companyId: string, usuarioAfectadoId: 
 export async function findInstructorAttendance(companyId: string, sessionId: string): Promise<InstructorAttendance | null> {
   const col = await getInstructorAttendancesCollection()
   return (await col.findOne({ companyId, sessionId }, { projection: { _id: 0 } })) as InstructorAttendance | null
+}
+
+export async function listCompanyAlerts(companyId: string): Promise<AsistenciaAlerta[]> {
+  const col = await getAsistenciaAlertasCollection()
+  return (await col.find({ companyId }, { projection: { _id: 0 } }).sort({ createdAt: -1 }).limit(2000).toArray()) as AsistenciaAlerta[]
+}
+
+export async function findAlert(companyId: string, id: string): Promise<AsistenciaAlerta | null> {
+  const col = await getAsistenciaAlertasCollection()
+  return (await col.findOne({ companyId, id }, { projection: { _id: 0 } })) as AsistenciaAlerta | null
+}
+
+export async function listCompanyJustificaciones(companyId: string, solicitanteUserId?: string): Promise<Justificacion[]> {
+  const col = await getJustificacionesCollection()
+  const filter: Record<string, unknown> = { companyId }
+  if (solicitanteUserId) filter.solicitanteUserId = solicitanteUserId
+  return (await col.find(filter, { projection: { _id: 0 } }).sort({ createdAt: -1 }).limit(2000).toArray()) as Justificacion[]
+}
+
+export async function findStudentAttendanceById(companyId: string, id: string): Promise<StudentAttendance | null> {
+  const col = await getStudentAttendancesCollection()
+  return (await col.findOne({ companyId, id }, { projection: { _id: 0 } })) as StudentAttendance | null
+}
+
+/** Asistencias de la institución en un rango de fechas (índice companyId+fecha). */
+export async function listAttendancesInRange(
+  companyId: string,
+  from: string,
+  to: string,
+  extra: { academicGroupIds?: string[]; estudianteUserId?: string; subjectId?: string; validacionIngreso?: string } = {},
+): Promise<StudentAttendance[]> {
+  const col = await getStudentAttendancesCollection()
+  const filter: Record<string, unknown> = { companyId }
+  if (from || to) filter.fecha = { ...(from ? { $gte: from } : {}), ...(to ? { $lte: to } : {}) }
+  if (extra.academicGroupIds) filter.academicGroupId = { $in: extra.academicGroupIds }
+  if (extra.estudianteUserId) filter.estudianteUserId = extra.estudianteUserId
+  if (extra.subjectId) filter.subjectId = extra.subjectId
+  if (extra.validacionIngreso) filter.validacionIngreso = extra.validacionIngreso
+  return (await col.find(filter, { projection: { _id: 0 } }).toArray()) as StudentAttendance[]
+}
+
+export async function listSubjectsByIds(companyId: string, ids: string[]): Promise<Subject[]> {
+  if (!ids.length) return []
+  const col = await getSubjectsCollection()
+  return (await col.find({ companyId, id: { $in: ids } }, { projection: { _id: 0 } }).toArray()) as Subject[]
 }

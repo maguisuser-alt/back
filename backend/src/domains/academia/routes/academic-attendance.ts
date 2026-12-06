@@ -18,13 +18,15 @@ import {
   validarQrTokenSesion,
 } from '../lib/database.js'
 import { registerFace, verifyFace } from '../lib/face-recognition.js'
-import { canViewStudent, isTeacherOfGroup, isTeacherOfSession } from '../lib/security.js'
+import { canReviewJustificacion, canSeeAlert, canSeeJustificacion, canViewStudent, isTeacherOfGroup, isTeacherOfSession } from '../lib/security.js'
+import { contarAsistencia, restarDias, resumirPorAlumno } from '../lib/attendance-summary.js'
 import { checkWithinLocation, todayInTimezone } from '../lib/geo.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { readLocalUser, updateAsistenciaAlerta, updateClassSession } from '../lib/database.js'
 import {
-  companyOf, findCompany, findGroup, findOpenStreakAlert, findSession, findStudentAttendance, findUserLite, listSessionAttendances,
-  listUsersLite, recentStudentAttendances, type UserLite,
+  companyOf, findAlert, findCompany, findGroup, findOpenStreakAlert, findSession, findStudentAttendance, findStudentAttendanceById,
+  findUserLite, listAttendancesInRange, listCompanyAlerts, listCompanyGroups, listCompanyJustificaciones, listSessionAttendances,
+  listSessionsByIds, listSubjectsByIds, listUsersLite, recentStudentAttendances, type UserLite,
 } from '../lib/scoped-read.js'
 import {
   calcularResumenSesion, debeRegistrarIngresoQr, ESTADOS_VALIDOS, parseClientSavedAt, resolverConfirmacion, type MotivoOmision,
@@ -44,8 +46,16 @@ export const academicAttendanceRouter = Router()
 academicAttendanceRouter.use(requireAuth)
 academicAttendanceRouter.use(requireCompanyType('academia'))
 
-const adminOrDocente = requireRole(['admin', 'docente'])
 const adminOrSupervisor = requireRole(['admin', 'supervisor'])
+const staffRoles = requireRole(['admin', 'supervisor', 'docente'])
+
+/** Rango AAAA-MM-DD; por defecto los últimos 30 días hasta hoy (zona de la institución). */
+function rangoFechas(fromQ: unknown, toQ: unknown, hoy: string): { from: string; to: string } {
+  const ok = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
+  const to = ok(toQ) ? toQ : hoy
+  const from = ok(fromQ) ? fromQ : restarDias(to, 30)
+  return from <= to ? { from, to } : { from: to, to: from }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // HELPERS
@@ -596,27 +606,42 @@ academicAttendanceRouter.post('/docente/confirmar-estudiantes', requireRole(['do
   res.json({ success: true, confirmados: resultados.length, resultados, session, resumen, omitidos })
 })
 
-/** PATCH /academic-attendance/student/:attendanceId/validar-ingreso — Admin/supervisor valida el ingreso */
-academicAttendanceRouter.patch('/student/:attendanceId/validar-ingreso', adminOrSupervisor, async (req, res) => {
-  const db = await readDatabase()
-  const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
-  const companyId = currentUser?.companyId || req.authUser!.companyId
+/**
+ * ¿Puede validar ingresos de esta sesión? admin y coordinación: sí; docente: solo de
+ * sus sesiones (principal o secundario). A4.
+ */
+async function puedeValidarSesion(role: string, userId: string, companyId: string, sessionId: string): Promise<boolean> {
+  if (role === 'admin' || role === 'supervisor') return true
+  if (role !== 'docente') return false
+  const session = await findSession(sessionId, companyId)
+  if (!session) return false
+  const grupo = await findGroup(session.academicGroupId, companyId)
+  return isTeacherOfSession(session, grupo, userId)
+}
+
+/** PATCH /academic-attendance/student/:attendanceId/validar-ingreso — admin, coordinación o docente de la sesión */
+academicAttendanceRouter.patch('/student/:attendanceId/validar-ingreso', staffRoles, async (req, res) => {
+  const currentUser = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(currentUser, req.authUser!.companyId)
   const { validacionIngreso, observaciones } = req.body as {
     validacionIngreso?: IngresoValidacion
     observaciones?: string
   }
 
-  const att = db.studentAttendances.find((a) => a.id === req.params.attendanceId && a.companyId === companyId)
+  const att = await findStudentAttendanceById(companyId, String(req.params.attendanceId))
   if (!att) return res.status(404).json({ message: 'Asistencia de estudiante no encontrada.' })
+  if (!(await puedeValidarSesion(req.authUser!.role, req.authUser!.userId, companyId, att.sessionId))) {
+    return res.status(403).json({ message: 'Solo el docente de la clase o la coordinación pueden validar este ingreso.' })
+  }
 
   if (validacionIngreso && ['pendiente', 'validado', 'rechazado', 'biometrico_ok', 'qr_ok'].includes(validacionIngreso)) {
     att.validacionIngreso = validacionIngreso
   } else if (validacionIngreso) {
     return res.status(400).json({ message: 'Estado de validación no válido.' })
   }
-  if (observaciones !== undefined) att.observaciones = observaciones
-  att.validadoPorId = currentUser?.id
-  att.validadoPorNombre = currentUser?.nombreCompleto
+  if (observaciones !== undefined) att.observaciones = String(observaciones ?? '').slice(0, 500)
+  if (currentUser?.id) att.validadoPorId = currentUser.id
+  if (currentUser?.nombreCompleto) att.validadoPorNombre = currentUser.nombreCompleto
   att.validadoA = new Date().toISOString()
   att.updatedAt = new Date().toISOString()
 
@@ -626,9 +651,10 @@ academicAttendanceRouter.patch('/student/:attendanceId/validar-ingreso', adminOr
 
 /**
  * POST /academic-attendance/validar-ingresos-masivo
- * Valida en lote los ingresos de estudiantes en una sesión (admin/supervisor)
+ * Valida en lote los ingresos de una sesión (admin, coordinación o docente de la sesión).
+ * Body: { sessionId, accion: 'validar_todos'|'rechazar_todos'|'personalizado', attendanceIds? }
  */
-academicAttendanceRouter.post('/validar-ingresos-masivo', adminOrSupervisor, async (req, res) => {
+academicAttendanceRouter.post('/validar-ingresos-masivo', staffRoles, async (req, res) => {
   const { sessionId, accion, attendanceIds } = req.body as {
     sessionId?: string
     accion?: 'validar_todos' | 'rechazar_todos' | 'personalizado'
@@ -636,12 +662,14 @@ academicAttendanceRouter.post('/validar-ingresos-masivo', adminOrSupervisor, asy
   }
   if (!sessionId) return res.status(400).json({ message: 'sessionId es requerido.' })
 
-  const db = await readDatabase()
-  const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
-  const companyId = currentUser?.companyId || req.authUser!.companyId
+  const currentUser = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(currentUser, req.authUser!.companyId)
+  if (!(await puedeValidarSesion(req.authUser!.role, req.authUser!.userId, companyId, String(sessionId)))) {
+    return res.status(403).json({ message: 'Solo el docente de la clase o la coordinación pueden validar estos ingresos.' })
+  }
   const ahora = new Date().toISOString()
 
-  let asistencias = db.studentAttendances.filter((a) => a.sessionId === sessionId && a.companyId === companyId)
+  let asistencias = await listSessionAttendances(companyId, String(sessionId))
   if (accion === 'personalizado' && Array.isArray(attendanceIds)) {
     asistencias = asistencias.filter((a) => attendanceIds.includes(a.id))
   }
@@ -649,8 +677,8 @@ academicAttendanceRouter.post('/validar-ingresos-masivo', adminOrSupervisor, asy
   const nuevoEstado: IngresoValidacion = (accion === 'rechazar_todos') ? 'rechazado' : 'validado'
   const actualizadas = await Promise.all(asistencias.map(async (a) => {
     a.validacionIngreso = nuevoEstado
-    a.validadoPorId = currentUser?.id
-    a.validadoPorNombre = currentUser?.nombreCompleto
+    if (currentUser?.id) a.validadoPorId = currentUser.id
+    if (currentUser?.nombreCompleto) a.validadoPorNombre = currentUser.nombreCompleto
     a.validadoA = ahora
     a.updatedAt = ahora
     await updateStudentAttendance(a)
@@ -659,27 +687,75 @@ academicAttendanceRouter.post('/validar-ingresos-masivo', adminOrSupervisor, asy
   res.json({ actualizadas: actualizadas.length, registros: actualizadas })
 })
 
+/**
+ * GET /academic-attendance/ingresos-pendientes?from=&to= — A4: ingresos por validar
+ * (rostro sin verificación real), agrupados por sesión. Admin/coordinación: toda la
+ * institución; docente: sus sesiones. Rango por defecto: últimos 30 días.
+ */
+academicAttendanceRouter.get('/ingresos-pendientes', staffRoles, async (req, res) => {
+  const me = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(me, req.authUser!.companyId)
+  const company = await findCompany(companyId)
+  const hoy = todayInTimezone(company?.settings?.timezone)
+  const { from, to } = rangoFechas(req.query.from, req.query.to, hoy)
+
+  const pendientes = await listAttendancesInRange(companyId, from, to, { validacionIngreso: 'pendiente' })
+  const sessionIds = [...new Set(pendientes.map((a) => a.sessionId))]
+  const sesiones = await listSessionsByIds(companyId, sessionIds)
+  let visibles = sesiones
+  if (req.authUser!.role === 'docente') {
+    const grupos = await listCompanyGroups(companyId)
+    const gById = new Map(grupos.map((g) => [g.id, g]))
+    visibles = sesiones.filter((s) => isTeacherOfSession(s, gById.get(s.academicGroupId), req.authUser!.userId))
+  }
+  const out = visibles
+    .map((s) => ({
+      sessionId: s.id,
+      fecha: s.fecha,
+      horaInicio: s.horaInicio,
+      subjectNombre: s.subjectNombre,
+      academicGroupNombre: s.academicGroupNombre,
+      registros: pendientes
+        .filter((a) => a.sessionId === s.id)
+        .map((a) => ({ attendanceId: a.id, estudianteUserId: a.estudianteUserId, estudianteNombre: a.estudianteNombre, horaIngreso: a.horaIngreso, metodo: a.metodo, estado: a.estado })),
+    }))
+    .filter((s) => s.registros.length > 0)
+    .sort((a, b) => `${b.fecha}T${b.horaInicio}`.localeCompare(`${a.fecha}T${a.horaInicio}`))
+  res.json({ from, to, total: out.reduce((n, s) => n + s.registros.length, 0), sesiones: out })
+})
+
 // ─────────────────────────────────────────────────────────────────────────────
 // JUSTIFICACIONES
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * GET /academic-attendance/justificaciones?estado=&solicitanteUserId=
+ * Estudiante: las suyas. Docente: las suyas + las de alumnos de sus grupos (A4).
+ * Admin/coordinación: todas. Cada una trae `puedoRevisar`.
+ */
 academicAttendanceRouter.get('/justificaciones', async (req, res) => {
-  const db = await readDatabase()
-  const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
-  const companyId = currentUser?.companyId || req.authUser!.companyId
+  const currentUser = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(currentUser, req.authUser!.companyId)
   const { solicitanteUserId, estado } = req.query
   const role = req.authUser!.role
-  let justificaciones = db.justificaciones.filter((j) => j.companyId === companyId)
+  const viewer = { role, userId: req.authUser!.userId }
+  let justificaciones: Justificacion[]
+  let grupos: Awaited<ReturnType<typeof listCompanyGroups>> = []
 
-  if (role === 'estudiante' || role === 'docente') {
-    justificaciones = justificaciones.filter((j) => j.solicitanteUserId === currentUser?.id)
-  } else if (typeof solicitanteUserId === 'string' && solicitanteUserId) {
-    justificaciones = justificaciones.filter((j) => j.solicitanteUserId === solicitanteUserId)
+  if (role === 'estudiante') {
+    justificaciones = await listCompanyJustificaciones(companyId, viewer.userId)
+  } else {
+    if (role === 'docente') grupos = await listCompanyGroups(companyId)
+    const filtroSolicitante = typeof solicitanteUserId === 'string' && solicitanteUserId ? solicitanteUserId : undefined
+    justificaciones = (await listCompanyJustificaciones(companyId, filtroSolicitante))
+      .filter((j) => canSeeJustificacion(viewer, j, grupos))
   }
   if (typeof estado === 'string' && estado) {
     justificaciones = justificaciones.filter((j) => j.estado === estado)
   }
-  res.json(justificaciones.sort((a, b) => b.createdAt.localeCompare(a.createdAt)))
+  res.json(justificaciones
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    .map((j) => ({ ...j, puedoRevisar: j.estado === 'pendiente' && canReviewJustificacion(viewer, j, grupos) })))
 })
 
 academicAttendanceRouter.post('/justificaciones', async (req, res) => {
@@ -730,7 +806,7 @@ academicAttendanceRouter.post('/justificaciones', async (req, res) => {
   res.status(201).json(j)
 })
 
-academicAttendanceRouter.patch('/justificaciones/:id/revisar', adminOrDocente, async (req, res) => {
+academicAttendanceRouter.patch('/justificaciones/:id/revisar', staffRoles, async (req, res) => {
   const db = await readDatabase()
   const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
   const companyId = currentUser?.companyId || req.authUser!.companyId
@@ -747,10 +823,9 @@ academicAttendanceRouter.patch('/justificaciones/:id/revisar', adminOrDocente, a
   if (j.solicitanteUserId === currentUser?.id) {
     return res.status(403).json({ message: 'No puedes revisar tu propia justificación.' })
   }
-  if (req.authUser!.role === 'docente') {
-    const esAlumnoSuyo = j.solicitanteRole === 'estudiante'
-      && db.academicGroups.some((g) => g.companyId === companyId && isTeacherOfGroup(g, req.authUser!.userId) && g.estudianteUserIds.includes(j.solicitanteUserId))
-    if (!esAlumnoSuyo) return res.status(403).json({ message: 'Solo puedes revisar justificaciones de alumnos de tus grupos.' })
+  const gruposInst = db.academicGroups.filter((g) => g.companyId === companyId)
+  if (!canReviewJustificacion({ role: req.authUser!.role, userId: req.authUser!.userId }, j, gruposInst)) {
+    return res.status(403).json({ message: 'Solo puedes revisar justificaciones de alumnos de tus grupos.' })
   }
   if (estado && !['aprobada', 'rechazada'].includes(estado)) {
     return res.status(400).json({ message: 'Estado no válido (aprobada/rechazada).' })
@@ -785,48 +860,78 @@ academicAttendanceRouter.patch('/justificaciones/:id/revisar', adminOrDocente, a
 // ALERTAS DE ASISTENCIA
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * GET /academic-attendance/alertas?tipo=&nivel=&leida=&resuelta=&academicGroupId=
+ * Estudiante: las suyas. Docente: las suyas + las de alumnos de sus grupos (A4).
+ * Admin/coordinación: todas. Para el personal, cada alerta de alumno trae `acudiente`
+ * (nombre y teléfono) para avisar por WhatsApp.
+ */
 academicAttendanceRouter.get('/alertas', async (req, res) => {
-  const db = await readDatabase()
-  const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
-  const companyId = currentUser?.companyId || req.authUser!.companyId
-  const { tipo, leida, nivel } = req.query
-  let alertas = db.asistenciaAlertas.filter((a) => a.companyId === companyId)
-  if (req.authUser!.role === 'docente' || req.authUser!.role === 'estudiante') {
-    alertas = alertas.filter((a) => a.usuarioAfectadoId === currentUser?.id)
-  }
+  const currentUser = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(currentUser, req.authUser!.companyId)
+  const { tipo, leida, nivel, resuelta, academicGroupId } = req.query
+  const role = req.authUser!.role
+  const viewer = { role, userId: req.authUser!.userId }
+  const necesitaGrupos = role === 'docente' || (typeof academicGroupId === 'string' && academicGroupId)
+  const grupos = necesitaGrupos ? await listCompanyGroups(companyId) : []
+  let alertas = (await listCompanyAlerts(companyId)).filter((a) => canSeeAlert(viewer, a, grupos))
   if (typeof tipo === 'string' && tipo) alertas = alertas.filter((a) => a.tipo === tipo)
   if (typeof nivel === 'string' && nivel) alertas = alertas.filter((a) => a.nivel === nivel)
   if (leida !== undefined) alertas = alertas.filter((a) => a.leida === (leida === 'true'))
-  res.json(alertas.sort((a, b) => b.createdAt.localeCompare(a.createdAt)))
+  if (resuelta === 'false') alertas = alertas.filter((a) => a.resuelta !== true)
+  else if (resuelta === 'true') alertas = alertas.filter((a) => a.resuelta === true)
+  if (typeof academicGroupId === 'string' && academicGroupId) {
+    const g = grupos.find((x) => x.id === academicGroupId)
+    alertas = alertas.filter((a) => a.academicGroupId === academicGroupId
+      || (!a.academicGroupId && Boolean(g?.estudianteUserIds.includes(a.usuarioAfectadoId))))
+  }
+  alertas.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+  if (role === 'estudiante') return res.json(alertas)
+
+  const ids = [...new Set(alertas.filter((a) => a.usuarioAfectadoRole === 'estudiante').map((a) => a.usuarioAfectadoId))]
+  const contactos = new Map((await listUsersLite(companyId, ids)).map((u) => [u.id, u]))
+  res.json(alertas.map((a) => {
+    const u = contactos.get(a.usuarioAfectadoId)
+    const acu = u?.estudiante?.acudiente
+    return {
+      ...a,
+      ...(acu ? { acudiente: { nombre: acu.nombre, parentesco: acu.parentesco, telefono: acu.telefono } } : {}),
+      ...(u?.telefono ? { telefono: u.telefono } : {}),
+    }
+  }))
 })
 
+/**
+ * PATCH /academic-attendance/alertas/:id — { leida?, resuelta? }
+ * `leida`: el afectado, el docente del alumno (A4) o la coordinación. `resuelta`: solo admin/coordinación.
+ */
 academicAttendanceRouter.patch('/alertas/:id', async (req, res) => {
-  const db = await readDatabase()
-  const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
-  const companyId = currentUser?.companyId || req.authUser!.companyId
-  const alerta = db.asistenciaAlertas.find((a) => a.id === req.params.id && a.companyId === companyId) as AsistenciaAlerta | undefined
+  const currentUser = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(currentUser, req.authUser!.companyId)
+  const alerta = await findAlert(companyId, String(req.params.id))
   if (!alerta) return res.status(404).json({ message: 'Alerta no encontrada.' })
   const role = req.authUser!.role
   const esAdmin = role === 'admin' || role === 'supervisor'
-  // Docente/estudiante: solo sus propias alertas (las mismas que ve en el GET).
-  if (!esAdmin && alerta.usuarioAfectadoId !== currentUser?.id) {
+  const grupos = role === 'docente' ? await listCompanyGroups(companyId) : []
+  if (!canSeeAlert({ role, userId: req.authUser!.userId }, alerta, grupos)) {
     return res.status(404).json({ message: 'Alerta no encontrada.' })
   }
 
   const { leida, resuelta } = req.body ?? {}
-  // "Resuelta" es una decisión de la coordinación, no del afectado.
+  // "Resuelta" es una decisión de la coordinación, no del afectado ni del docente.
   if (resuelta !== undefined && !esAdmin) {
     return res.status(403).json({ message: 'Solo la coordinación puede marcar una alerta como resuelta.' })
   }
+  const ahora = new Date().toISOString()
   if (leida !== undefined) {
     alerta.leida = Boolean(leida)
-    alerta.leidaPor = currentUser?.id
-    alerta.leidaA = new Date().toISOString()
+    alerta.leidaPor = req.authUser!.userId
+    alerta.leidaA = ahora
   }
   if (resuelta !== undefined) {
     alerta.resuelta = Boolean(resuelta)
-    alerta.resueltaPor = currentUser?.id
-    alerta.resueltaA = new Date().toISOString()
+    alerta.resueltaPor = req.authUser!.userId
+    alerta.resueltaA = ahora
   }
   await updateAsistenciaAlerta(alerta)
   res.json(alerta)
@@ -948,65 +1053,112 @@ academicAttendanceRouter.get('/face/profile-enhanced', async (req, res) => {
 // REPORTES / PORCENTAJES DE ASISTENCIA
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * GET /academic-attendance/student/:userId/porcentaje-asistencia?from=&to=&subjectId=&academicGroupId=
+ * Sin registros: totalSesiones 0 y porcentajes null (antes 1 y 0 %). B1: lecturas acotadas.
+ */
 academicAttendanceRouter.get('/student/:userId/porcentaje-asistencia', async (req, res) => {
-  const db = await readDatabase()
-  const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
-  const companyId = currentUser?.companyId || req.authUser!.companyId
+  const currentUser = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(currentUser, req.authUser!.companyId)
   const { from, to, subjectId, academicGroupId } = req.query
+  const studentId = String(req.params.userId)
   // Estudiante: solo el suyo. Docente: alumnos de sus grupos. Coordinación: todos.
-  const groupsOfCompany = db.academicGroups.filter((g) => g.companyId === companyId)
-  if (!canViewStudent({ role: req.authUser!.role, userId: req.authUser!.userId }, req.params.userId, groupsOfCompany)) {
+  const groupsOfCompany = req.authUser!.role === 'docente' ? await listCompanyGroups(companyId) : []
+  if (!canViewStudent({ role: req.authUser!.role, userId: req.authUser!.userId }, studentId, groupsOfCompany)) {
     return res.status(403).json({ message: 'No puedes ver la asistencia de este estudiante.' })
   }
 
-  let atributos = db.studentAttendances.filter((a) => a.companyId === companyId && a.estudianteUserId === req.params.userId)
-  if (typeof from === 'string' && from) atributos = atributos.filter((a) => a.fecha >= from)
-  if (typeof to === 'string' && to) atributos = atributos.filter((a) => a.fecha <= to)
-  if (typeof subjectId === 'string' && subjectId) atributos = atributos.filter((a) => a.subjectId === subjectId)
+  let atributos = await listAttendancesInRange(
+    companyId,
+    typeof from === 'string' ? from : '',
+    typeof to === 'string' ? to : '',
+    {
+      estudianteUserId: studentId,
+      ...(typeof subjectId === 'string' && subjectId ? { subjectId } : {}),
+    },
+  )
   if (typeof academicGroupId === 'string' && academicGroupId) atributos = atributos.filter((a) => a.academicGroupId === academicGroupId)
 
-  const total = atributos.length || 1
-  const presentes = atributos.filter((a) => a.estado === 'presente').length
-  const tardanzas = atributos.filter((a) => a.estado === 'tardanza').length
-  const justificados = atributos.filter((a) => a.estado === 'justificado').length
-  const ausentes = atributos.filter((a) => a.estado === 'ausente').length
-  const porcentajeAsistencia = Math.round(((presentes + tardanzas + justificados) / total) * 1000) / 10
-  const porcentajeAsistenciaEstricto = Math.round((presentes / total) * 1000) / 10
-
-  // Por materia
-  const porMateria: Array<{
-    subjectId: string
-    subjectNombre?: string
-    total: number
-    porcentajeAsistencia: number
-  }> = []
+  const conteo = contarAsistencia(atributos)
   const bySubject = new Map<string, typeof atributos>()
   for (const a of atributos) {
     if (!bySubject.has(a.subjectId)) bySubject.set(a.subjectId, [])
     bySubject.get(a.subjectId)!.push(a)
   }
-  for (const [sid, list] of bySubject) {
-    const t = list.length || 1
-    const p = list.filter((a) => a.estado === 'presente' || a.estado === 'tardanza' || a.estado === 'justificado').length
-    porMateria.push({
-      subjectId: sid,
-      subjectNombre: db.subjects.find((s) => s.id === sid)?.nombre,
-      total: list.length,
-      porcentajeAsistencia: Math.round((p / t) * 1000) / 10,
-    })
-  }
+  const subjects = new Map((await listSubjectsByIds(companyId, [...bySubject.keys()])).map((s) => [s.id, s.nombre]))
+  const porMateria = [...bySubject].map(([sid, list]) => ({
+    subjectId: sid,
+    subjectNombre: subjects.get(sid),
+    total: list.length,
+    porcentajeAsistencia: contarAsistencia(list).porcentajeAsistencia,
+  }))
 
   res.json({
-    userId: req.params.userId,
+    userId: studentId,
     from: from ?? null,
     to: to ?? null,
-    totalSesiones: total,
-    presentes,
-    tardanzas,
-    justificados,
-    ausentes,
-    porcentajeAsistencia,
-    porcentajeAsistenciaEstricto,
+    totalSesiones: conteo.totalSesiones,
+    presentes: conteo.presentes,
+    tardanzas: conteo.tardanzas,
+    justificados: conteo.justificados,
+    ausentes: conteo.ausentes,
+    excusasPendientes: conteo.excusasPendientes,
+    porcentajeAsistencia: conteo.porcentajeAsistencia,
+    porcentajeAsistenciaEstricto: conteo.porcentajeAsistenciaEstricto,
     porMateria,
+  })
+})
+
+/**
+ * GET /academic-attendance/resumen?academicGroupId=&from=&to= — A4: % y semáforo por alumno.
+ * Admin y coordinación: cualquier grupo (sin grupo: todos). Docente: solo sus grupos
+ * (grupo ajeno → 403). Rango por defecto: últimos 30 días en la zona de la institución.
+ */
+academicAttendanceRouter.get('/resumen', staffRoles, async (req, res) => {
+  const me = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(me, req.authUser!.companyId)
+  const company = await findCompany(companyId)
+  const hoy = todayInTimezone(company?.settings?.timezone)
+  const { from, to } = rangoFechas(req.query.from, req.query.to, hoy)
+  const max = company?.settings?.maxInasistenciaPorcentaje ?? 20
+  const role = req.authUser!.role
+  const groupId = typeof req.query.academicGroupId === 'string' ? req.query.academicGroupId : ''
+
+  const todos = await listCompanyGroups(companyId)
+  let grupos = role === 'docente' ? todos.filter((g) => isTeacherOfGroup(g, req.authUser!.userId)) : todos.filter((g) => g.activo !== false)
+  if (groupId) {
+    const g = todos.find((x) => x.id === groupId)
+    if (!g) return res.status(404).json({ message: 'Grupo académico no encontrado.' })
+    if (role === 'docente' && !isTeacherOfGroup(g, req.authUser!.userId)) {
+      return res.status(403).json({ message: 'No eres docente de este grupo.' })
+    }
+    grupos = [g]
+  }
+  const gruposPorAlumno = new Map<string, string[]>()
+  for (const g of grupos) for (const uid of g.estudianteUserIds ?? []) {
+    if (!gruposPorAlumno.has(uid)) gruposPorAlumno.set(uid, [])
+    gruposPorAlumno.get(uid)!.push(g.id)
+  }
+  const ids = [...gruposPorAlumno.keys()]
+  const [usuarios, atts] = await Promise.all([
+    listUsersLite(companyId, ids),
+    // Docente o grupo elegido: solo la asistencia de esos grupos.
+    listAttendancesInRange(companyId, from, to, (groupId || role === 'docente') ? { academicGroupIds: grupos.map((g) => g.id) } : {}),
+  ])
+  const alumnos = usuarios
+    .filter((u) => u.role === 'estudiante' && u.activa !== false)
+    .map((u) => ({
+      userId: u.id,
+      nombreCompleto: u.nombreCompleto,
+      codigo: u.estudiante?.codigo,
+      academicGroupIds: gruposPorAlumno.get(u.id) ?? [],
+      ...(u.estudiante?.acudiente ? { acudiente: { nombre: u.estudiante.acudiente.nombre, telefono: u.estudiante.acudiente.telefono } } : {}),
+    }))
+  const visibles = new Set(alumnos.map((a) => a.userId))
+  res.json({
+    from, to,
+    academicGroupId: groupId || null,
+    maxInasistenciaPorcentaje: max,
+    estudiantes: resumirPorAlumno(alumnos, atts.filter((a) => visibles.has(a.estudianteUserId)), max),
   })
 })

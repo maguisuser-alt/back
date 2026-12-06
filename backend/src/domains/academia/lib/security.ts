@@ -49,6 +49,49 @@ export function canViewStudent(
   return false
 }
 
+type Viewer = { role: string; userId: string }
+
+/** ¿El docente enseña en algún grupo donde está este alumno? */
+export function isStudentOfTeacher(teacherId: string, studentId: string, groups: GroupLike[]): boolean {
+  return groups.some((g) => isTeacherOfGroup(g, teacherId) && isStudentOfGroup(g, studentId))
+}
+
+/**
+ * A4 — ¿Puede `viewer` ver la alerta?
+ *  - admin / supervisor: todas las de su institución.
+ *  - docente: las suyas y las de alumnos de sus grupos.
+ *  - estudiante: solo las suyas.
+ */
+export function canSeeAlert(viewer: Viewer, alerta: { usuarioAfectadoId: string; usuarioAfectadoRole?: string }, groups: GroupLike[]): boolean {
+  if (viewer.role === 'admin' || viewer.role === 'supervisor' || viewer.role === 'root') return true
+  if (alerta.usuarioAfectadoId === viewer.userId) return true
+  if (viewer.role === 'docente') {
+    return alerta.usuarioAfectadoRole !== 'docente' && isStudentOfTeacher(viewer.userId, alerta.usuarioAfectadoId, groups)
+  }
+  return false
+}
+
+/** A4 — ¿Puede ver la excusa? Mismo criterio que las alertas. */
+export function canSeeJustificacion(viewer: Viewer, j: { solicitanteUserId: string; solicitanteRole?: string }, groups: GroupLike[]): boolean {
+  if (viewer.role === 'admin' || viewer.role === 'supervisor' || viewer.role === 'root') return true
+  if (j.solicitanteUserId === viewer.userId) return true
+  if (viewer.role === 'docente') {
+    return j.solicitanteRole === 'estudiante' && isStudentOfTeacher(viewer.userId, j.solicitanteUserId, groups)
+  }
+  return false
+}
+
+/**
+ * ¿Puede revisar (aprobar o rechazar) la excusa? Nadie revisa las suyas.
+ * admin y coordinación: todas; docente: las de alumnos de sus grupos.
+ */
+export function canReviewJustificacion(viewer: Viewer, j: { solicitanteUserId: string; solicitanteRole?: string }, groups: GroupLike[]): boolean {
+  if (j.solicitanteUserId === viewer.userId) return false
+  if (viewer.role === 'admin' || viewer.role === 'supervisor') return true
+  if (viewer.role === 'docente') return j.solicitanteRole === 'estudiante' && isStudentOfTeacher(viewer.userId, j.solicitanteUserId, groups)
+  return false
+}
+
 /** Campos que nunca salen del servidor (biometría y credenciales). */
 const SENSITIVE_USER_FIELDS = ['passwordHash', 'pinHash', 'faceDescriptor', 'faceProfile', 'biometric', 'webauthn', 'credentials'] as const
 

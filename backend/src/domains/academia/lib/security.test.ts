@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  canViewStudent, createSessionQrToken, isTeacherOfGroup, isTeacherOfSession, lateMinutes, localDateTimeToMs,
+  canReviewJustificacion, canSeeAlert, canSeeJustificacion, canViewStudent, createSessionQrToken, isTeacherOfGroup, isTeacherOfSession, lateMinutes, localDateTimeToMs,
   publicUser, signQrToken, verifyQrToken,
 } from './security.ts'
 
@@ -62,4 +62,30 @@ test('el token de createSessionQrToken (lo que codifica el QR) se verifica; alte
   assert.equal(verifyQrToken(`${p}.${flipped}`, new Date(now), 'k'), null, 'firma alterada')
   assert.equal(verifyQrToken(qr.payload, new Date(now), 'k'), null, 'el payload JSON sin firma no sirve')
   assert.notEqual(createSessionQrToken('sess-1', 'c1', 2, now, 'k').token, qr.token, 'cada rotación cambia el token')
+})
+
+test('alertas: el docente ve las de sus alumnos y no las de otros grupos', () => {
+  const otro = { docenteUserId: 'd3', estudianteUserIds: ['e9'] }
+  const groups = [group, otro]
+  const deE1 = { usuarioAfectadoId: 'e1', usuarioAfectadoRole: 'estudiante' }
+  const deE9 = { usuarioAfectadoId: 'e9', usuarioAfectadoRole: 'estudiante' }
+  assert.ok(canSeeAlert({ role: 'docente', userId: 'd2' }, deE1, groups), 'secundario del grupo')
+  assert.ok(!canSeeAlert({ role: 'docente', userId: 'd2' }, deE9, groups), 'alumno de otro grupo')
+  assert.ok(canSeeAlert({ role: 'docente', userId: 'd3' }, { usuarioAfectadoId: 'd3', usuarioAfectadoRole: 'docente' }, groups), 'la suya')
+  assert.ok(!canSeeAlert({ role: 'docente', userId: 'd1' }, { usuarioAfectadoId: 'd3', usuarioAfectadoRole: 'docente' }, groups), 'la de otro docente')
+  assert.ok(canSeeAlert({ role: 'supervisor', userId: 's' }, deE9, groups))
+  assert.ok(!canSeeAlert({ role: 'estudiante', userId: 'e2' }, deE1, groups))
+})
+
+test('excusas: ver y revisar según el rol; nadie revisa las suyas', () => {
+  const groups = [group]
+  const deE1 = { solicitanteUserId: 'e1', solicitanteRole: 'estudiante' }
+  const deD2 = { solicitanteUserId: 'd2', solicitanteRole: 'docente' }
+  assert.ok(canSeeJustificacion({ role: 'docente', userId: 'd1' }, deE1, groups))
+  assert.ok(!canSeeJustificacion({ role: 'docente', userId: 'd9' }, deE1, groups))
+  assert.ok(!canSeeJustificacion({ role: 'docente', userId: 'd1' }, deD2, groups), 'la de otro docente no')
+  assert.ok(canReviewJustificacion({ role: 'docente', userId: 'd2' }, deE1, groups))
+  assert.ok(!canReviewJustificacion({ role: 'docente', userId: 'd2' }, deD2, groups), 'la suya no')
+  assert.ok(canReviewJustificacion({ role: 'admin', userId: 'a' }, deD2, groups))
+  assert.ok(!canReviewJustificacion({ role: 'estudiante', userId: 'e1' }, deE1, groups))
 })
