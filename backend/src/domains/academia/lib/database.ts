@@ -4,7 +4,7 @@
  * helpers CRUD persisten directamente en Mongo.
  */
 import { nanoid } from 'nanoid'
-import { lateMinutes, signQrToken, verifyQrToken } from './security.js'
+import { createSessionQrToken, lateMinutes, verifyQrToken } from './security.js'
 import {
   getAcademicCoursesCollection,
   getAcademicEventsCollection,
@@ -467,10 +467,7 @@ export function calcularMinutosTardanza(
 
 /** QR de la sesión FIRMADO (HMAC): sin la clave del servidor no se puede fabricar. */
 export function generarQrTokenSesion(sessionId: string, companyId: string, expiracionMin = 30): { token: string; payload: string; expiracion: string } {
-  const expiracion = new Date(Date.now() + expiracionMin * 60_000).toISOString()
-  const data = { sessionId, companyId, exp: expiracion, nonce: nanoid(8) }
-  const token = signQrToken(data)
-  return { token, payload: JSON.stringify(data), expiracion }
+  return createSessionQrToken(sessionId, companyId, expiracionMin)
 }
 
 export function validarQrTokenSesion(token: string): { sessionId: string; companyId: string } | null {

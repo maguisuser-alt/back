@@ -9,12 +9,13 @@
  * que hace `$set` del objeto completo y, como el cliente de Mongo no usa
  * `ignoreUndefined`, escribiría `null` en los campos que no se leyeron.
  */
-import type { AcademicGroup, AsistenciaAlerta, ClassSession, Company, StudentAttendance, User } from '../types.js'
+import type { AcademicGroup, AsistenciaAlerta, ClassSession, Company, InstructorAttendance, StudentAttendance, User } from '../types.js'
 import {
   getAcademicGroupsCollection,
   getAsistenciaAlertasCollection,
   getClassSessionsCollection,
   getCompaniesCollection,
+  getInstructorAttendancesCollection,
   getStudentAttendancesCollection,
   getUsersCollection,
 } from './mongodb.js'
@@ -105,4 +106,9 @@ export async function findOpenStreakAlert(companyId: string, usuarioAfectadoId: 
   const col = await getAsistenciaAlertasCollection()
   return (await col.find({ companyId, usuarioAfectadoId, tipo: 'faltas_consecutivas', resuelta: { $ne: true } }, { projection: { _id: 0 } })
     .sort({ createdAt: -1 }).limit(1).next()) as AsistenciaAlerta | null
+}
+
+export async function findInstructorAttendance(companyId: string, sessionId: string): Promise<InstructorAttendance | null> {
+  const col = await getInstructorAttendancesCollection()
+  return (await col.findOne({ companyId, sessionId }, { projection: { _id: 0 } })) as InstructorAttendance | null
 }

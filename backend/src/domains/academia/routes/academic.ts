@@ -31,7 +31,10 @@ import { clearPin, syncStaffFromTurnos, usersWithPin } from '../lib/turnos-link.
 import { isTeacherOfGroup, isTeacherOfSession, localDateTimeToMs, publicUser } from '../lib/security.js'
 import { isValidEmail, parseFechaNacimiento, sanitizeAcudiente } from '../lib/student-contact.js'
 import { checkImportPayload, validateImportRows, type ImportRowInput } from '../lib/people-import.js'
-import { companyOf, findCompany, findGroup, findUserLite, listCompanyIdentities } from '../lib/scoped-read.js'
+import {
+  companyOf, findCompany, findGroup, findInstructorAttendance, findSession, findStudentAttendance, findUserLite,
+  listCompanyIdentities, listSessionAttendances, listUsersLite,
+} from '../lib/scoped-read.js'
 import { nanoid } from 'nanoid'
 import type {
   AcademicEvent,
@@ -704,13 +707,16 @@ academicRouter.get('/sessions', async (req, res) => {
   res.json(sessions)
 })
 
+/**
+ * GET /academic/sessions/:id — detalle de la clase.
+ * B1: lecturas acotadas (el proyector del QR lo consulta cada 10 s).
+ */
 academicRouter.get('/sessions/:id', async (req, res) => {
-  const db = await readDatabase()
-  const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
-  const companyId = resolveCompanyIdForUser(db, currentUser)
-  const session = db.classSessions.find((s) => s.id === req.params.id && s.companyId === companyId)
+  const me = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(me, req.authUser!.companyId)
+  const session = await findSession(String(req.params.id), companyId)
   if (!session) return res.status(404).json({ message: 'Sesión no encontrada.' })
-  const grupo = db.academicGroups.find((g) => g.id === session.academicGroupId)
+  const grupo = await findGroup(session.academicGroupId, companyId)
   const role = req.authUser!.role
   const userId = req.authUser!.userId
   if (role === 'docente' && !isTeacherOfSession(session, grupo, userId)) {
@@ -719,16 +725,20 @@ academicRouter.get('/sessions/:id', async (req, res) => {
   if (role === 'estudiante') {
     // El estudiante ve la clase y SOLO su propia asistencia (no la de sus compañeros).
     if (!grupo || !grupo.estudianteUserIds.includes(userId)) return res.status(404).json({ message: 'Sesión no encontrada.' })
-    const mine = db.studentAttendances.find((a) => a.sessionId === session.id && a.estudianteUserId === userId) ?? null
+    const mine = await findStudentAttendance(companyId, session.id, userId)
     const { qrToken: _q, qrPayload: _p, asistenciaResumen: _r, ...rest } = session as ClassSession & Record<string, unknown>
     return res.json({ ...rest, miAsistencia: mine })
   }
 
-  const attendances = db.studentAttendances.filter((a) => a.sessionId === session.id)
-  const instructorAtt = db.instructorAttendances.find((a) => a.sessionId === session.id)
+  const [attendances, instructorAtt, alumnos] = await Promise.all([
+    listSessionAttendances(companyId, session.id),
+    findInstructorAttendance(companyId, session.id),
+    listUsersLite(companyId, grupo?.estudianteUserIds ?? []),
+  ])
+  const byId = new Map(alumnos.map((u) => [u.id, u]))
   const estudiantes = grupo
     ? grupo.estudianteUserIds.map((uid) => {
-      const u = db.users.find((x) => x.id === uid)
+      const u = byId.get(uid)
       const att = attendances.find((a) => a.estudianteUserId === uid)
       return {
         userId: uid,
@@ -976,18 +986,25 @@ academicRouter.post('/sessions/:id/estado', adminOrDocente, async (req, res) => 
   res.json({ id: session.id, estado: session.estado, ausentesMarcados })
 })
 
-/** Genera (o regenera) el QR dinámico de una sesión */
+/**
+ * Genera (o regenera) el QR dinámico de una sesión. Respuesta: { token, payload, expiracion }.
+ * El QR debe codificar `token` (firmado). El proyector rota cada 45 s con expiracionMin: 2.
+ */
 academicRouter.post('/sessions/:id/generate-qr', adminOrDocente, async (req, res) => {
-  const db = await readDatabase()
-  const currentUser = db.users.find((u) => u.id === req.authUser!.userId)
-  const companyId = resolveCompanyIdForUser(db, currentUser)
-  const session = db.classSessions.find((s) => s.id === req.params.id && s.companyId === companyId) as ClassSession | undefined
+  const me = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(me, req.authUser!.companyId)
+  const session = await findSession(String(req.params.id), companyId)
   if (!session) return res.status(404).json({ message: 'Sesión no encontrada.' })
-  if (req.authUser!.role === 'docente' && session.docenteUserId !== req.authUser!.userId) {
-    return res.status(403).json({ message: 'No eres el docente de esta sesión.' })
+  const grupo = await findGroup(session.academicGroupId, companyId)
+  if (req.authUser!.role === 'docente' && !isTeacherOfSession(session, grupo, req.authUser!.userId)) {
+    return res.status(403).json({ message: 'No eres docente de esta sesión.' })
   }
   if (session.estado === 'finalizada' || session.estado === 'cancelada') {
-    return res.status(409).json({ message: 'La sesión está finalizada/cancelada.' })
+    return res.status(409).json({ message: 'La sesión está finalizada/cancelada.', code: 'SESION_CERRADA' })
+  }
+  const company = await findCompany(companyId)
+  if (company?.settings?.habilitarQrDinamico === false) {
+    return res.status(409).json({ message: 'La institución tiene desactivado el QR de asistencia.', code: 'QR_DESHABILITADO' })
   }
 
   const { expiracionMin } = req.body ?? {}

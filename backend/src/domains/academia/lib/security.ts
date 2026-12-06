@@ -6,7 +6,7 @@
  *  - QR de asistencia firmado (HMAC): ya no se puede fabricar uno a mano.
  *  - Minutos de tardanza con la hora de la institución, no la del servidor.
  */
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { getQrSecret } from '../../../core/config.js'
 
 type GroupLike = { docenteUserId?: string; docentes?: Array<{ docenteUserId: string }>; estudianteUserIds?: string[] }
@@ -72,6 +72,16 @@ function sign(payloadB64: string, secret: string): string {
 export function signQrToken(data: { sessionId: string; companyId: string; exp: string; nonce: string }, secret = qrSecret()): string {
   const payload = Buffer.from(JSON.stringify(data)).toString('base64url')
   return `${payload}.${sign(payload, secret)}`
+}
+
+/**
+ * Crea el token del QR de una sesión. El QR debe codificar ESTE token (firmado),
+ * no el `payload`, que es JSON sin firma. Rotación sugerida: cada 45 s con 2 min de vida.
+ */
+export function createSessionQrToken(sessionId: string, companyId: string, expiracionMin = 30, now = Date.now(), secret = qrSecret()): { token: string; payload: string; expiracion: string } {
+  const expiracion = new Date(now + expiracionMin * 60_000).toISOString()
+  const data = { sessionId, companyId, exp: expiracion, nonce: randomBytes(6).toString('base64url') }
+  return { token: signQrToken(data, secret), payload: JSON.stringify(data), expiracion }
 }
 
 export function verifyQrToken(token: string, now = new Date(), secret = qrSecret()): { sessionId: string; companyId: string } | null {

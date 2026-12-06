@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  canViewStudent, isTeacherOfGroup, isTeacherOfSession, lateMinutes, localDateTimeToMs,
+  canViewStudent, createSessionQrToken, isTeacherOfGroup, isTeacherOfSession, lateMinutes, localDateTimeToMs,
   publicUser, signQrToken, verifyQrToken,
 } from './security.ts'
 
@@ -49,4 +49,17 @@ test('tardanza con la hora de Bogotá, no la del servidor', () => {
 
 test('hora local de la clase a instante UTC', () => {
   assert.equal(new Date(localDateTimeToMs('2026-12-03', '08:00', 'America/Bogota')).toISOString(), '2026-12-03T13:00:00.000Z')
+})
+
+test('el token de createSessionQrToken (lo que codifica el QR) se verifica; alterado o vencido no', () => {
+  const now = Date.parse('2026-12-07T12:00:00Z')
+  const qr = createSessionQrToken('sess-1', 'c1', 2, now, 'k')
+  assert.equal(qr.expiracion, '2026-12-07T12:02:00.000Z')
+  assert.deepEqual(verifyQrToken(qr.token, new Date(now + 60_000), 'k'), { sessionId: 'sess-1', companyId: 'c1' })
+  assert.equal(verifyQrToken(qr.token, new Date(now + 3 * 60_000), 'k'), null, 'a los 3 min ya venció')
+  const [p, sig] = qr.token.split('.')
+  const flipped = sig.slice(0, -1) + (sig.endsWith('A') ? 'B' : 'A')
+  assert.equal(verifyQrToken(`${p}.${flipped}`, new Date(now), 'k'), null, 'firma alterada')
+  assert.equal(verifyQrToken(qr.payload, new Date(now), 'k'), null, 'el payload JSON sin firma no sirve')
+  assert.notEqual(createSessionQrToken('sess-1', 'c1', 2, now, 'k').token, qr.token, 'cada rotación cambia el token')
 })

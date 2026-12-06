@@ -23,11 +23,11 @@ import { checkWithinLocation, todayInTimezone } from '../lib/geo.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { readLocalUser, updateAsistenciaAlerta, updateClassSession } from '../lib/database.js'
 import {
-  companyOf, findCompany, findGroup, findOpenStreakAlert, findSession, findUserLite, listSessionAttendances,
+  companyOf, findCompany, findGroup, findOpenStreakAlert, findSession, findStudentAttendance, findUserLite, listSessionAttendances,
   listUsersLite, recentStudentAttendances, type UserLite,
 } from '../lib/scoped-read.js'
 import {
-  calcularResumenSesion, ESTADOS_VALIDOS, parseClientSavedAt, resolverConfirmacion, type MotivoOmision,
+  calcularResumenSesion, debeRegistrarIngresoQr, ESTADOS_VALIDOS, parseClientSavedAt, resolverConfirmacion, type MotivoOmision,
 } from '../lib/attendance-confirm.js'
 import { decidirAlerta, mensajeAlerta, nivelAlerta, rachaAusencias } from '../lib/attendance-alerts.js'
 import type {
@@ -61,46 +61,63 @@ function calcularEstadoAsistenciaPorTardanza(minutosTardanza: number, maxTardanz
 // INGRESO DE ESTUDIANTE — por QR, biométrico facial o manual
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** POST /academic-attendance/student/ingreso-qr — Estudiante escanea QR de la sesión */
+/**
+ * POST /academic-attendance/student/ingreso-qr — Estudiante escanea el QR de la sesión.
+ * Body: { qrToken, photoBase64? }  (latitude/longitude se ignoran: el QR prueba presencia)
+ * Errores con `code`: QR_INVALIDO (400), QR_OTRO_DIA (409), SESION_CERRADA (409),
+ * NO_ES_TU_GRUPO (403), QR_OTRA_INSTITUCION (403), SOLO_ESTUDIANTES (403).
+ * B1: lecturas acotadas (recibe ráfagas de 20–40 escaneos por minuto al empezar la clase).
+ */
 academicAttendanceRouter.post('/student/ingreso-qr', async (req, res) => {
-  const { qrToken, latitude, longitude, photoBase64 } = req.body ?? {}
-  if (!qrToken) return res.status(400).json({ message: 'QR token es requerido.' })
+  const { qrToken, photoBase64 } = req.body ?? {}
+  if (!qrToken) return res.status(400).json({ message: 'QR token es requerido.', code: 'QR_INVALIDO' })
 
   const decoded = validarQrTokenSesion(String(qrToken))
-  if (!decoded) return res.status(400).json({ message: 'QR inválido o expirado. Pide al docente regenerar el QR.' })
+  if (!decoded) return res.status(400).json({ message: 'QR vencido o inválido. Escanea el código que está en pantalla ahora.', code: 'QR_INVALIDO' })
 
-  const db = await readDatabase()
-  const user = db.users.find((u) => u.id === req.authUser!.userId)
+  const user = await findUserLite(req.authUser!.userId)
   if (!user) return res.status(404).json({ message: 'Usuario no encontrado.' })
   if (user.role !== 'estudiante') {
-    return res.status(403).json({ message: 'Solo estudiantes pueden registrar ingreso por QR.' })
+    return res.status(403).json({ message: 'Solo estudiantes pueden registrar ingreso por QR.', code: 'SOLO_ESTUDIANTES' })
   }
-  const companyId = user.companyId || req.authUser!.companyId
-  if (decoded.companyId !== companyId) return res.status(403).json({ message: 'Este QR no pertenece a tu institución.' })
+  const companyId = companyOf(user, req.authUser!.companyId)
+  if (decoded.companyId !== companyId) return res.status(403).json({ message: 'Este QR no pertenece a tu institución.', code: 'QR_OTRA_INSTITUCION' })
 
-  const session = db.classSessions.find((s) => s.id === decoded.sessionId && s.companyId === companyId)
+  const session = await findSession(decoded.sessionId, companyId)
   if (!session) return res.status(404).json({ message: 'Sesión de clase no encontrada.' })
   if (session.estado === 'cancelada' || session.estado === 'finalizada') {
-    return res.status(409).json({ message: 'La sesión no está disponible para registro.' })
+    return res.status(409).json({ message: 'La clase ya terminó o fue cancelada.', code: 'SESION_CERRADA' })
   }
 
-  const grupo = db.academicGroups.find((g) => g.id === session.academicGroupId)
+  const [grupo, company] = await Promise.all([findGroup(session.academicGroupId, companyId), findCompany(companyId)])
   if (!grupo || !grupo.estudianteUserIds.includes(user.id)) {
-    return res.status(403).json({ message: 'No perteneces a este grupo académico.' })
+    return res.status(403).json({ message: 'No perteneces a este grupo.', code: 'NO_ES_TU_GRUPO' })
+  }
+  // El QR solo sirve el día de la clase (en la hora de la institución).
+  if (session.fecha !== todayInTimezone(company?.settings?.timezone)) {
+    return res.status(409).json({ message: 'Este QR es de una clase de otro día.', code: 'QR_OTRO_DIA' })
   }
 
-  const company = db.companies.find((c) => c.id === companyId)
-  // El QR solo sirve el día de la clase (en la hora de la institución).
-  if (session.fecha !== todayInTimezone(company?.settings.timezone)) {
-    return res.status(409).json({ message: 'Este QR es de una clase de otro día.' })
+  // Si el docente ya confirmó (o ya marcó antes), el QR no cambia nada.
+  const existente = await findStudentAttendance(companyId, session.id, user.id)
+  if (!debeRegistrarIngresoQr(existente)) {
+    return res.json({
+      success: true,
+      yaRegistrado: true,
+      attendance: existente,
+      session: { id: session.id, nombre: session.academicGroupNombre, subject: session.subjectNombre, fecha: session.fecha, horaInicio: session.horaInicio },
+      minutosTardanza: existente?.minutosTardanza ?? 0,
+      validacionIngreso: existente?.validacionIngreso,
+    })
   }
-  const tolerancia = session.toleranciaIngresoMin ?? company?.settings.toleranciaIngresoMin ?? 15
+
+  const tolerancia = session.toleranciaIngresoMin ?? company?.settings?.toleranciaIngresoMin ?? 15
   const maxTardanza = 30
 
-  // Verificación biométrica facial si hay foto
+  // Verificación biométrica facial si hay foto (opcional; el QR nunca la exige).
   let validacionIngreso: IngresoValidacion = 'qr_ok'
   let confianzaRostro: number | undefined
-  if (photoBase64 && company?.settings.requireBiometric) {
+  if (photoBase64 && company?.settings?.requireBiometric) {
     const resultado = await verifyFace(user.id, String(photoBase64))
     if (!resultado.verified) {
       return res.status(403).json({
@@ -116,7 +133,7 @@ academicAttendanceRouter.post('/student/ingreso-qr', async (req, res) => {
   }
 
   const ahora = new Date().toISOString()
-  const minutosTardanza = calcularMinutosTardanza(session.horaInicio, ahora, tolerancia, company?.settings.timezone)
+  const minutosTardanza = calcularMinutosTardanza(session.horaInicio, ahora, tolerancia, company?.settings?.timezone)
   const estadoBase = calcularEstadoAsistenciaPorTardanza(minutosTardanza, maxTardanza)
 
   const att = await upsertStudentAttendance(
@@ -134,8 +151,8 @@ academicAttendanceRouter.post('/student/ingreso-qr', async (req, res) => {
       metodo: photoBase64 ? 'biometrico_facial' : 'qr',
       validacionIngreso,
       minutosTardanza,
-      observaciones: confianzaRostro !== undefined ? `Confianza facial: ${confianzaRostro}%` : undefined,
-      createdAt: ahora,
+      ...(confianzaRostro !== undefined ? { observaciones: `Confianza facial: ${confianzaRostro}%` } : {}),
+      ...(existente ? {} : { createdAt: ahora }),
       updatedAt: ahora,
     },
   )
@@ -143,7 +160,7 @@ academicAttendanceRouter.post('/student/ingreso-qr', async (req, res) => {
   res.json({
     success: true,
     attendance: att,
-    session: { id: session.id, nombre: session.academicGroupNombre, fecha: session.fecha, horaInicio: session.horaInicio },
+    session: { id: session.id, nombre: session.academicGroupNombre, subject: session.subjectNombre, fecha: session.fecha, horaInicio: session.horaInicio },
     minutosTardanza,
     validacionIngreso,
   })
