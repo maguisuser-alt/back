@@ -106,6 +106,48 @@ export type UserBiometricProfile = {
   credentials: StoredWebAuthnCredential[]
 }
 
+// ── Acudiente y consentimiento (A5 / A6) ─────────────────────────────────────
+
+export type Parentesco = 'madre' | 'padre' | 'tutor' | 'abuelo' | 'hermano' | 'otro'
+
+/** Persona responsable de un alumno (normalmente menor de edad). Solo contacto. */
+export type Acudiente = {
+  nombre: string
+  parentesco?: Parentesco
+  /** Solo dígitos con indicativo, p. ej. "573001234567". */
+  telefono?: string
+  correo?: string
+}
+
+/**
+ * RESERVADO para A6 (consentimiento del titular o del acudiente, Ley 1581).
+ * En esta iteración no se escribe; se define para no migrar datos después.
+ */
+export type ConsentimientoDatos = {
+  version: string
+  otorgadoPor: 'titular' | 'acudiente'
+  nombreFirmante: string
+  documentoFirmante?: string
+  parentesco?: Parentesco
+  aceptaDatos: boolean
+  aceptaBiometria: boolean
+  fecha: string
+  ip?: string
+  userAgent?: string
+  revocadoA?: string
+}
+
+export type DatosEstudiante = {
+  codigo?: string
+  cursoId?: string
+  fechaIngreso?: string
+  /** AAAA-MM-DD: sirve para saber si es menor de edad. */
+  fechaNacimiento?: string
+  acudiente?: Acudiente
+  /** RESERVADO (A6): no se escribe en esta iteración. */
+  consentimiento?: ConsentimientoDatos
+}
+
 export type User = {
   id: string
   companyId: string
@@ -121,7 +163,7 @@ export type User = {
   positionId?: string
   activa: boolean
   docente?: { codigo?: string; titulo?: string; especialidad?: string }
-  estudiante?: { codigo?: string; cursoId?: string; fechaIngreso?: string }
+  estudiante?: DatosEstudiante
   biometric?: UserBiometricProfile
   /** Descriptor facial legacy (128 floats). */
   faceDescriptor?: number[]

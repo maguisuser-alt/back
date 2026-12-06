@@ -27,8 +27,10 @@ import {
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { clearPin, syncStaffFromTurnos, usersWithPin } from '../lib/turnos-link.js'
 import { isTeacherOfGroup, isTeacherOfSession, localDateTimeToMs, publicUser } from '../lib/security.js'
+import { isValidEmail, parseFechaNacimiento, sanitizeAcudiente } from '../lib/student-contact.js'
 import type {
   AcademicEvent,
+  DatosEstudiante,
   AcademicGroup,
   AcademicGroupTeacher,
   ClassSession,
@@ -726,6 +728,11 @@ academicRouter.get('/sessions/:id', async (req, res) => {
         userId: uid,
         nombreCompleto: u?.nombreCompleto,
         codigo: u?.estudiante?.codigo,
+        // A5: contacto para avisar por WhatsApp (solo personal; el alumno no ve esto).
+        telefono: u?.telefono || undefined,
+        acudiente: u?.estudiante?.acudiente
+          ? { nombre: u.estudiante.acudiente.nombre, parentesco: u.estudiante.acudiente.parentesco, telefono: u.estudiante.acudiente.telefono }
+          : undefined,
         asistencia: att ?? null,
       }
     })
@@ -1201,8 +1208,15 @@ academicRouter.post('/people', adminOnly, async (req, res) => {
   if (!role || !['docente', 'estudiante'].includes(role)) {
     return res.status(400).json({ message: 'El rol debe ser "docente" o "estudiante".' })
   }
-  if (!nombreCompleto || !tipoDocumento || !numeroDocumento || !correo) {
-    return res.status(400).json({ message: 'Nombre, tipo/número de documento y correo son requeridos.' })
+  // El correo es opcional para alumnos (muchos no tienen); para docentes sigue siendo obligatorio.
+  const correoLimpio = typeof correo === 'string' ? correo.trim() : ''
+  if (!nombreCompleto || !tipoDocumento || !numeroDocumento || (role === 'docente' && !correoLimpio)) {
+    return res.status(400).json({ message: role === 'docente'
+      ? 'Nombre, tipo/número de documento y correo son requeridos.'
+      : 'Nombre y tipo/número de documento son requeridos.' })
+  }
+  if (correoLimpio && !isValidEmail(correoLimpio)) {
+    return res.status(400).json({ message: 'Correo no válido.' })
   }
 
   const db = await readDatabase()
@@ -1214,7 +1228,10 @@ academicRouter.post('/people', adminOnly, async (req, res) => {
     return res.status(409).json({ message: 'Los docentes son los empleados de turnos: créalos en turnos y aparecerán aquí.' })
   }
 
-  const dup = db.users.find((u) => u.companyId === companyId && (u.correo === correo || u.numeroDocumento === numeroDocumento))
+  // Duplicados: por documento siempre; por correo solo si viene (antes los correos vacíos chocaban).
+  const doc = String(numeroDocumento).trim()
+  const dup = db.users.find((u) => u.companyId === companyId
+    && (u.numeroDocumento === doc || (correoLimpio !== '' && (u.correo || '').toLowerCase() === correoLimpio.toLowerCase())))
   if (dup) return res.status(409).json({ message: 'Ya existe una persona con ese correo o documento en esta institución.' })
 
   const cargo = role === 'docente' ? 'Docente' : 'Estudiante'
@@ -1226,21 +1243,32 @@ academicRouter.post('/people', adminOnly, async (req, res) => {
       especialidad: body.docente.especialidad ? String(body.docente.especialidad) : undefined,
     }
   }
-  if (role === 'estudiante' && body.estudiante) {
-    extra.estudiante = {
-      codigo: body.estudiante.codigo ? String(body.estudiante.codigo) : undefined,
-      cursoId: body.estudiante.cursoId ? String(body.estudiante.cursoId) : undefined,
+  if (role === 'estudiante') {
+    const est = (body.estudiante && typeof body.estudiante === 'object') ? body.estudiante : {}
+    const datos: DatosEstudiante = {
+      codigo: est.codigo ? String(est.codigo).slice(0, 120) : undefined,
+      cursoId: est.cursoId ? String(est.cursoId) : undefined,
       fechaIngreso: new Date().toISOString(),
     }
+    if (est.fechaNacimiento) {
+      const f = parseFechaNacimiento(est.fechaNacimiento)
+      if (!f) return res.status(400).json({ message: 'Fecha de nacimiento no válida (AAAA-MM-DD).' })
+      datos.fechaNacimiento = f
+    }
+    const acu = sanitizeAcudiente(est.acudiente)
+    if (acu.error) return res.status(400).json({ message: acu.error, campo: acu.campo })
+    if (acu.value) datos.acudiente = acu.value
+    // Sin claves undefined: el cliente de Mongo las guardaría como null.
+    extra.estudiante = Object.fromEntries(Object.entries(datos).filter(([, v]) => v !== undefined))
   }
 
   const user = await createUser({
     companyId,
     nombreCompleto: String(nombreCompleto),
     tipoDocumento: String(tipoDocumento),
-    numeroDocumento: String(numeroDocumento),
-    correo: String(correo),
-    telefono: telefono ? String(telefono) : undefined,
+    numeroDocumento: doc,
+    correo: correoLimpio,
+    ...(telefono ? { telefono: String(telefono).trim() } : {}),
     cargo,
     role,
     activa: true,
@@ -1270,7 +1298,12 @@ academicRouter.patch('/people/:userId', adminOnly, async (req, res) => {
   if (body.nombreCompleto !== undefined) user.nombreCompleto = String(body.nombreCompleto)
   if (body.tipoDocumento !== undefined) user.tipoDocumento = String(body.tipoDocumento)
   if (body.numeroDocumento !== undefined) user.numeroDocumento = String(body.numeroDocumento)
-  if (body.correo !== undefined) user.correo = String(body.correo)
+  if (body.correo !== undefined) {
+    const c = String(body.correo ?? '').trim()
+    if (c && !isValidEmail(c)) return res.status(400).json({ message: 'Correo no válido.' })
+    if (!c && user.role === 'docente') return res.status(400).json({ message: 'El correo del docente es obligatorio.' })
+    user.correo = c
+  }
   if (body.telefono !== undefined) user.telefono = body.telefono ? String(body.telefono) : undefined
   if (body.activa !== undefined) user.activa = Boolean(body.activa)
   // Solo campos conocidos (antes se mezclaba cualquier objeto del cliente).
@@ -1292,7 +1325,25 @@ academicRouter.patch('/people/:userId', adminOnly, async (req, res) => {
     if (est.cursoId && !db.academicCourses.some((c) => c.id === est.cursoId && c.companyId === companyId)) {
       return res.status(400).json({ message: 'El curso indicado no existe en la institución.' })
     }
-    user.estudiante = { ...(user.estudiante ?? {}), ...est } as typeof user.estudiante
+    const next: DatosEstudiante = { ...(user.estudiante ?? {}), ...est }
+    // fechaNacimiento y acudiente NO van por pick(): el acudiente es un objeto
+    // y pick() lo convertiría en "[object Object]".
+    const raw = body.estudiante as Record<string, unknown>
+    if (raw.fechaNacimiento !== undefined) {
+      if (raw.fechaNacimiento === null || raw.fechaNacimiento === '') delete next.fechaNacimiento
+      else {
+        const f = parseFechaNacimiento(raw.fechaNacimiento)
+        if (!f) return res.status(400).json({ message: 'Fecha de nacimiento no válida (AAAA-MM-DD).' })
+        next.fechaNacimiento = f
+      }
+    }
+    if (raw.acudiente !== undefined) {
+      const acu = sanitizeAcudiente(raw.acudiente)
+      if (acu.error) return res.status(400).json({ message: acu.error, campo: acu.campo })
+      if (acu.value === null) delete next.acudiente
+      else if (acu.value) next.acudiente = acu.value
+    }
+    user.estudiante = next
   }
 
   await updateUser(user)
