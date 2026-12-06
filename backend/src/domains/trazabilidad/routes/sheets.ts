@@ -17,6 +17,7 @@ import { getDb } from '../lib/mongodb.js'
 import { parseDocument } from '../lib/document-parser.js'
 import { callGas } from '../lib/gas.js'
 import { appendRows } from '../lib/append-rows.js'
+import { pickColumns } from '../lib/pick-columns.js'
 
 export const sheetsRouter = Router()
 
@@ -93,13 +94,13 @@ sheetsRouter.post('/preview', async (req, res) => {
 
 /**
  * POST /api/sheets/import
- * Body: { companyId, fileName, mimeType, base64, sheetName? }
+ * Body: { companyId, fileName, mimeType, base64, sheetName?, columns?: number[] }
  * Importa la tabla SOLO a la app (la guarda en Mongo) para poder mirar y usar
  * los datos dentro de la aplicación, sin crear ninguna Google Sheet ni requerir
  * la configuración de Google Drive / Apps Script.
  */
 sheetsRouter.post('/import', async (req, res) => {
-  const { companyId, fileName, mimeType, base64, sheetName } = req.body ?? {}
+  const { companyId, fileName, mimeType, base64, sheetName, columns } = req.body ?? {}
 
   if (!companyId?.trim()) { res.status(400).json({ message: 'companyId es requerido.' }); return }
   if (!base64 || !fileName) { res.status(400).json({ message: 'fileName y base64 son requeridos.' }); return }
@@ -109,7 +110,8 @@ sheetsRouter.post('/import', async (req, res) => {
   }
 
   try {
-    const table = await parseDocument(base64, fileName, mimeType)
+    // Solo las columnas que el usuario eligió en la revisión (opcional).
+    const table = pickColumns(await parseDocument(base64, fileName, mimeType), columns)
     if (table.headers.length === 0 && table.rows.length === 0) {
       res.status(422).json({ message: 'No se encontró ninguna tabla en el documento.' }); return
     }
@@ -140,11 +142,11 @@ sheetsRouter.post('/import', async (req, res) => {
 
 /**
  * POST /api/sheets
- * Body: { companyId, fileName, mimeType, base64, sheetName? }
+ * Body: { companyId, fileName, mimeType, base64, sheetName?, columns?: number[] }
  * Parsea el documento, crea el Sheet en Drive y guarda la referencia.
  */
 sheetsRouter.post('/', async (req, res) => {
-  const { companyId, fileName, mimeType, base64, sheetName } = req.body ?? {}
+  const { companyId, fileName, mimeType, base64, sheetName, columns } = req.body ?? {}
 
   if (!companyId?.trim()) { res.status(400).json({ message: 'companyId es requerido.' }); return }
   if (!base64 || !fileName) { res.status(400).json({ message: 'fileName y base64 son requeridos.' }); return }
@@ -160,7 +162,8 @@ sheetsRouter.post('/', async (req, res) => {
 
   try {
     // 1. Parsear el documento a tabla
-    const table = await parseDocument(base64, fileName, mimeType)
+    // Solo las columnas que el usuario eligió en la revisión (opcional).
+    const table = pickColumns(await parseDocument(base64, fileName, mimeType), columns)
     if (table.headers.length === 0 && table.rows.length === 0) {
       res.status(422).json({ message: 'No se encontró ninguna tabla en el documento.' }); return
     }
