@@ -55,9 +55,25 @@ function toTable(matrix: unknown[][]): ParsedTable {
   }
 }
 
+/**
+ * Texto de un CSV respetando tildes y eñes: UTF-8 (con o sin BOM, como lo
+ * exportan Google Sheets y Excel «CSV UTF-8») y, si no es UTF-8 válido,
+ * Windows-1252 (el «CSV» clásico de Excel en español).
+ */
+export function decodeCsv(bytes: Uint8Array): string {
+  let u = bytes
+  if (u[0] === 0xef && u[1] === 0xbb && u[2] === 0xbf) u = u.subarray(3)
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(u)
+  } catch {
+    return new TextDecoder('windows-1252').decode(u)
+  }
+}
+
 /** Parsea CSV o XLSX desde un buffer usando SheetJS. */
-function parseSpreadsheet(buffer: Buffer): ParsedTable {
-  const wb = XLSX.read(buffer, { type: 'buffer' })
+function parseSpreadsheet(buffer: Buffer, kind: DocumentKind): ParsedTable {
+  // SheetJS lee los bytes de un CSV como Latin-1 y rompe el UTF-8 («CÃ³digo»).
+  const wb = kind === 'csv' ? XLSX.read(decodeCsv(buffer), { type: 'string' }) : XLSX.read(buffer, { type: 'buffer' })
   const firstSheetName = wb.SheetNames[0]
   if (!firstSheetName) return { headers: [], rows: [] }
   const sheet = wb.Sheets[firstSheetName]
@@ -171,7 +187,7 @@ export async function parseDocument(
   const buffer = Buffer.from(clean, 'base64')
 
   if (kind === 'csv' || kind === 'xlsx') {
-    return parseSpreadsheet(buffer)
+    return parseSpreadsheet(buffer, kind)
   }
   return parsePdf(buffer)
 }
