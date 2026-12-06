@@ -7,8 +7,10 @@ import {
   createAcademicGroup,
   createClassSession,
   createSubject,
+  addStudentsToGroup,
   createUser,
   createUserInvitation,
+  createUsersBulk,
   deleteAcademicCourse,
   deleteAcademicGroup,
   deleteClassSession,
@@ -28,6 +30,9 @@ import { requireAuth, requireRole } from '../middleware/auth.js'
 import { clearPin, syncStaffFromTurnos, usersWithPin } from '../lib/turnos-link.js'
 import { isTeacherOfGroup, isTeacherOfSession, localDateTimeToMs, publicUser } from '../lib/security.js'
 import { isValidEmail, parseFechaNacimiento, sanitizeAcudiente } from '../lib/student-contact.js'
+import { checkImportPayload, validateImportRows, type ImportRowInput } from '../lib/people-import.js'
+import { companyOf, findCompany, findGroup, findUserLite, listCompanyIdentities } from '../lib/scoped-read.js'
+import { nanoid } from 'nanoid'
 import type {
   AcademicEvent,
   DatosEstudiante,
@@ -36,6 +41,7 @@ import type {
   ClassSession,
   HorarioFranja,
   Subject,
+  User,
 } from '../types.js'
 
 export const academicRouter = Router()
@@ -1277,6 +1283,114 @@ academicRouter.post('/people', adminOnly, async (req, res) => {
   })
 
   res.status(201).json(user)
+})
+
+/**
+ * POST /api/academic/people/bulk — A3: importación masiva de alumnos (solo admin).
+ * Body: { dryRun?: boolean, academicGroupId?: string, personas: ImportRowInput[] } (máx. 500 filas).
+ * Con dryRun no escribe nada. Los alumnos que ya existen (mismo documento) NO se
+ * modifican; si viene un grupo, se agregan a él.
+ */
+academicRouter.post('/people/bulk', adminOnly, async (req, res) => {
+  const body = req.body ?? {}
+  const payloadError = checkImportPayload(body.personas)
+  if (payloadError) return res.status(400).json({ message: payloadError })
+  const dryRun = body.dryRun !== false
+
+  const me = await findUserLite(req.authUser!.userId)
+  const companyId = companyOf(me, req.authUser!.companyId)
+  const groupId = typeof body.academicGroupId === 'string' ? body.academicGroupId.trim() : ''
+  const grupo = groupId ? await findGroup(groupId, companyId) : null
+  if (groupId && !grupo) return res.status(404).json({ message: 'Grupo académico no encontrado.' })
+
+  // Lectura acotada (B1): solo identidades de la institución, sin readDatabase().
+  const identidades = await listCompanyIdentities(companyId)
+  const byDoc = new Map<string, string>()
+  const byEmail = new Map<string, string>()
+  for (const u of identidades) {
+    if (u.numeroDocumento) byDoc.set(String(u.numeroDocumento), u.id)
+    if (u.correo) byEmail.set(String(u.correo).toLowerCase(), u.id)
+  }
+  const company = await findCompany(companyId)
+  const hoy = todayInTimezone(company?.settings?.timezone)
+  const resultados = validateImportRows(body.personas as ImportRowInput[], byDoc, byEmail, hoy)
+
+  type FilaOut = { fila: number; estado: 'valida' | 'creado' | 'existente' | 'error'; userId?: string; mensaje?: string; errores?: Array<{ campo: string; mensaje: string }> }
+  const filas: FilaOut[] = []
+  let creados = 0
+  const paraGrupo: string[] = []
+
+  if (dryRun) {
+    for (const r of resultados) {
+      if (r.estado === 'valida') filas.push({ fila: r.fila, estado: 'valida' })
+      else if (r.estado === 'existente') filas.push({ fila: r.fila, estado: 'existente', userId: r.userId, mensaje: r.mensaje })
+      else filas.push({ fila: r.fila, estado: 'error', errores: r.errores })
+    }
+  } else {
+    const ahora = new Date().toISOString()
+    const nuevos: User[] = []
+    const filaDeDoc = new Map<string, number>()
+    for (const r of resultados) {
+      if (r.estado !== 'valida') continue
+      const d = r.data
+      const estudiante: DatosEstudiante = { fechaIngreso: ahora }
+      if (d.codigo) estudiante.codigo = d.codigo
+      if (d.fechaNacimiento) estudiante.fechaNacimiento = d.fechaNacimiento
+      if (d.acudiente) estudiante.acudiente = d.acudiente
+      // Mismo formato que createUser(), sin claves undefined (se guardarían como null).
+      const doc: User = {
+        id: `user-${Date.now()}-${nanoid(4)}`, companyId,
+        nombreCompleto: d.nombreCompleto, tipoDocumento: d.tipoDocumento, numeroDocumento: d.numeroDocumento,
+        correo: d.correo, cargo: 'Estudiante', role: 'estudiante', activa: true, estudiante, createdAt: ahora,
+      }
+      if (d.telefono) doc.telefono = d.telefono
+      nuevos.push(doc)
+      filaDeDoc.set(d.numeroDocumento, r.fila)
+    }
+    const { duplicados } = await createUsersBulk(nuevos)
+    // Si hubo carrera con otra importación, el documento ya existe: se busca su id.
+    const idsDuplicados = duplicados.size
+      ? new Map((await listCompanyIdentities(companyId)).filter((u) => u.numeroDocumento && duplicados.has(String(u.numeroDocumento))).map((u) => [String(u.numeroDocumento), u.id]))
+      : new Map<string, string>()
+    const creadoPorFila = new Map<number, string>()
+    for (const n of nuevos) {
+      if (duplicados.has(n.numeroDocumento)) continue
+      creadoPorFila.set(filaDeDoc.get(n.numeroDocumento)!, n.id)
+    }
+    for (const r of resultados) {
+      if (r.estado === 'error') { filas.push({ fila: r.fila, estado: 'error', errores: r.errores }); continue }
+      if (r.estado === 'existente') { filas.push({ fila: r.fila, estado: 'existente', userId: r.userId, mensaje: r.mensaje }); paraGrupo.push(r.userId); continue }
+      const id = creadoPorFila.get(r.fila)
+      if (id) { filas.push({ fila: r.fila, estado: 'creado', userId: id }); creados++; paraGrupo.push(id); continue }
+      const dupId = idsDuplicados.get(r.data.numeroDocumento)
+      filas.push({ fila: r.fila, estado: 'existente', userId: dupId, mensaje: 'Se creó al mismo tiempo en otra importación.' })
+      if (dupId) paraGrupo.push(dupId)
+    }
+  }
+
+  let agregados = 0
+  if (grupo) {
+    const yaEn = new Set(grupo.estudianteUserIds ?? [])
+    if (dryRun) {
+      agregados = 0
+    } else {
+      const nuevosEnGrupo = [...new Set(paraGrupo)].filter((id) => !yaEn.has(id))
+      await addStudentsToGroup(grupo.id, companyId, nuevosEnGrupo)
+      agregados = nuevosEnGrupo.length
+    }
+  }
+
+  const count = (e: FilaOut['estado']) => filas.filter((f) => f.estado === e).length
+  res.json({
+    dryRun,
+    total: filas.length,
+    validas: dryRun ? count('valida') : creados,
+    existentes: count('existente'),
+    conError: count('error'),
+    creados,
+    grupo: grupo ? { id: grupo.id, nombre: grupo.nombre, agregados } : null,
+    filas,
+  })
 })
 
 /** PATCH /api/academic/people/:userId — edita datos de un docente/estudiante */

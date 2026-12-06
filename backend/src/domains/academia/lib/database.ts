@@ -144,6 +144,43 @@ export async function createUser(user: Omit<User, 'id'>) {
   return doc
 }
 
+/**
+ * A3 — Alta masiva. `ordered: false`: si una fila choca con el índice único
+ * companyId+numeroDocumento (otra importación en paralelo), las demás se crean
+ * igual y esa fila se informa como existente.
+ * Devuelve los documentos (numeroDocumento) que NO se crearon por duplicado.
+ */
+export async function createUsersBulk(docs: User[]): Promise<{ duplicados: Set<string> }> {
+  const duplicados = new Set<string>()
+  if (!docs.length) return { duplicados }
+  const col = await getUsersCollection()
+  try {
+    await col.insertMany(docs.map((d) => ({ ...d })) as any[], { ordered: false })
+  } catch (err) {
+    type WriteErr = { code?: number; index?: number; err?: { code?: number; index?: number } }
+    const writeErrors = (err as { writeErrors?: WriteErr[] | WriteErr }).writeErrors
+    const list: WriteErr[] = Array.isArray(writeErrors) ? writeErrors : writeErrors ? [writeErrors] : []
+    if (!list.length) throw err
+    for (const we of list) {
+      const code = we.code ?? we.err?.code
+      const index = we.index ?? we.err?.index
+      if (code !== 11000 || index === undefined) throw err
+      duplicados.add(docs[index].numeroDocumento)
+    }
+  }
+  return { duplicados }
+}
+
+/** Agrega alumnos a un grupo sin repetir ni leer el grupo completo. */
+export async function addStudentsToGroup(groupId: string, companyId: string, userIds: string[]) {
+  if (!userIds.length) return
+  const col = await getAcademicGroupsCollection()
+  await col.updateOne(
+    { id: groupId, companyId },
+    { $addToSet: { estudianteUserIds: { $each: userIds } }, $set: { updatedAt: new Date().toISOString() } } as any,
+  )
+}
+
 export async function updateUser(user: User) {
   const normalized: User = { ...user, biometric: normalizeUserBiometricProfile(user) }
   const col = await getUsersCollection()
