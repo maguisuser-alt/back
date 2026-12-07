@@ -8,6 +8,7 @@
   - [0002: cola de correo en Mongo](adr/0002-cola-correo-outbox-mongo.md)
   - [0003: destinatarios en lista permitida](adr/0003-destinatarios-lista-permitida.md)
 - **Estado:** propuesta para revisión. Este documento no cambia código.
+- **Actualización (2026-12-07):** el proveedor y el servicio de correo se rediseñaron con la restricción "100 % gratis" en [2026-12-07-correo-gratuito.md](2026-12-07-correo-gratuito.md) y el [ADR 0004](adr/0004-correo-gratuito-brevo-servicio-comun.md), que reemplaza al 0001. Las §4 y §4.1 de este documento quedan sustituidas. El outbox, la lista permitida y la UI siguen vigentes para una iteración posterior.
 
 ---
 
