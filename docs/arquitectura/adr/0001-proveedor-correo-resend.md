@@ -1,7 +1,7 @@
 # ADR 0001: Proveedor de correo del Tracer: Resend por HTTP detrás de una interfaz y SMTP como alternativa
 
 - **Fecha:** 2026-12-07
-- **Estado:** propuesta
+- **Estado:** reemplazado por [ADR 0004](0004-correo-gratuito-brevo-servicio-comun.md) (2026-12-07). Resend se mantiene solo como adaptador opcional y como respaldo cuando haya un dominio propio.
 - **Plan:** [../2026-12-07-correo-tracer.md](../2026-12-07-correo-tracer.md)
 
 ## Contexto
