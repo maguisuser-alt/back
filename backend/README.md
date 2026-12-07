@@ -60,7 +60,34 @@ npm run typecheck && npm test && npm run build
 | `TRUST_PROXY_HOPS` | Opcional (default 1) | Saltos de proxy de confianza, para que `req.ip` sea la IP del cliente |
 | `ENABLE_WHATSAPP_TURNOS`, `ENABLE_WHATSAPP_WEB` | Opcional | Activan Baileys en cada dominio |
 | `GITHUB_*` / `R2_*` / `GAS_WEBHOOK_URL` | Para fotos | Almacenamiento de fotos de trazabilidad |
-| `SMTP_*` / `RESEND_*` | Para correo | Envío de registros por correo |
+| `EMAIL_*`, `BREVO_API_KEY`, `MAILJET_*`, `RESEND_*`, `SMTP_*` | Para correo | Ver la sección **Correo** |
+
+## Correo
+
+Servicio común en `src/core/email/` (`sendEmail` nunca rechaza y devuelve `{ ok }` con el error clasificado). Diseño: `docs/arquitectura/2026-12-07-correo-gratuito.md` y ADR 0004. Hoy lo usa el Tracer (informe del registro al completarlo y envío manual). Las variables están comentadas en `.env.example`.
+
+**Configurar Brevo en Render (gratis, sin dominio propio).** Hacerlo en **los dos** servicios de Render:
+
+1. En Brevo (plan Free): *Senders*, agrega y confirma un buzón dedicado; en *SMTP & API* crea una clave de API v3; en la seguridad de la cuenta desactiva el bloqueo por IP autorizadas (Render no tiene IP fija).
+2. En Render, *Environment*: `EMAIL_PROVIDER=brevo`, `BREVO_API_KEY` (secreto), `EMAIL_FROM=Ommex Notificaciones <buzon-verificado@ejemplo.com>` y, opcional, `EMAIL_REPLY_TO`. Respaldo opcional: `EMAIL_FALLBACK_PROVIDER=mailjet`, `MAILJET_API_KEY`, `MAILJET_SECRET_KEY`.
+3. Sin `EMAIL_PROVIDER` ni claves nuevas, el comportamiento no cambia: si existe `RESEND_API_KEY` se sigue usando Resend (el remitente sale de `EMAIL_FROM` o `RESEND_FROM`; ya no hay `onboarding@resend.dev` implícito).
+
+**Probar en local sin enviar nada.** Sin variables de correo y fuera de producción se usa `console`: el correo se imprime en la consola (destinatarios enmascarados). Con `EMAIL_PROVIDER=file` se guardan `.html`, `.txt` y `.json` en `EMAIL_FILE_DIR` (por defecto `./tmp/emails`). `EMAIL_REDIRECT_TO=qa@ejemplo.com` desvía todo envío real a esa dirección con el prefijo `[PRUEBA]`.
+
+**Endpoint de prueba** (solo root o `ADMIN_TOKEN`, en cada servidor, límite de 5 pruebas cada 10 minutos por servidor):
+
+```bash
+# Estado de la configuración (sin secretos)
+curl -sS https://<servidor>.onrender.com/trazabilidad/api/admin/email/status -H "X-Admin-Token: $ADMIN_TOKEN"
+# Verificar sin enviar (dryRun)
+curl -sS -X POST https://<servidor>.onrender.com/trazabilidad/api/admin/email/test \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"to":"tu-correo@ejemplo.com","dryRun":true}'
+# Enviar el correo de prueba
+curl -sS -X POST https://<servidor>.onrender.com/trazabilidad/api/admin/email/test \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"to":"tu-correo@ejemplo.com","note":"Prueba"}'
+```
+
+Al arrancar se registra una línea `[email] proveedor=… remitente=…` (sin secretos). Prueba hacia Gmail y Outlook: con remitente de Gmail por Brevo pueden caer en spam; autenticar un dominio mejora la entrega sin cambiar código.
 
 ## Autenticación (resumen)
 
