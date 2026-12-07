@@ -28,3 +28,6 @@ Thumbs.db
 gateway/
 back-turnos/
 front-turnos/
+
+# Correo: salida del proveedor "file" (modo prueba local)
+tmp/emails/
