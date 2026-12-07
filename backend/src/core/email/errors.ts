@@ -63,3 +63,11 @@ export function sanitizeDetail(text: unknown, secrets: Array<string | undefined>
   s = s.replace(EMAIL_IN_TEXT, (m) => maskEmail(m)).replace(/\s+/g, ' ').trim()
   return s.length > max ? `${s.slice(0, max - 1)}…` : s
 }
+
+/** HTTP para el envío manual de un registro (plan §10.2). */
+export function httpStatusForSend(code: EmailErrorCode, kind: EmailErrorKind): number {
+  if (code === 'INVALID_RECIPIENT' || code === 'TOO_MANY_RECIPIENTS') return 400
+  if (kind === 'config') return 503
+  if (kind === 'permanent') return 502
+  return 503
+}

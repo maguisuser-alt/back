@@ -7,8 +7,12 @@ import { Router } from 'express'
 import { asyncHandler } from '../../../core/http.js'
 import { getDb, getOperationsCollection } from '../lib/mongodb.js'
 import { runCleanupOldOperations } from '../jobs/cleanupOldOperations.js'
+import { adminEmailRouter } from './admin-email.js'
 
 export const adminRouter = Router()
+
+// Estado y prueba del correo (GET /email/status, POST /email/test).
+adminRouter.use('/email', adminEmailRouter)
 
 // Endpoint manual de limpieza (útil para cron externo, p. ej. cron-job.org, con X-Admin-Token).
 // Solo POST: un GET no debe borrar datos (el GET anterior se eliminó).

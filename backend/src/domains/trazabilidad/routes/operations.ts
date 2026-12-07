@@ -3,7 +3,8 @@ import { getOperationsCollection, getProductsCatalogCollection, getMovementsColl
 import { generateTrackingCode } from '../lib/tracking-code.js'
 import { uploadToDrive, deletePhotoStorage } from '../lib/drive-upload.js'
 import { refreshPhotoUrls } from '../lib/storage.js'
-import { sendOperationEmail } from '../lib/email.js'
+import { sendOperationEmail, sendOperationEmailInBackground } from '../lib/email.js'
+import { httpStatusForSend } from '../../../core/email/errors.js'
 import { getStepsForType, LINEA_BLANCA_STEPS, OPTIONAL_STEPS, normalizeClientTimestamp, type CompanyLocation, type LineaBlancaProduct, type LocationRef, type OperationType, type PhotoRecord } from '../types.js'
 import { existingClientKeys, isDuplicateKey } from '../lib/photo-dedupe.js'
 import { referencedPhotoIdsExcept, isPhotoShared, isPrefixReferenced } from '../lib/photo-refs.js'
@@ -1525,7 +1526,8 @@ operationsRouter.patch('/:trackingCode/complete', async (req, res) => {
             photos: Array<{ driveUrl?: string; comment?: string }>
           }>,
         }
-        void sendOperationEmail(settings.emailTo as string, opForEmail)
+        // En segundo plano y sin posibilidad de unhandledRejection: el helper registra cualquier fallo.
+        sendOperationEmailInBackground(settings.emailTo as string, opForEmail, { companyId: operation.companyId as string | undefined })
       }
     } catch (err) {
       console.error('[operations] Error al enviar correo de completado:', err)
@@ -2157,9 +2159,10 @@ operationsRouter.post('/:trackingCode/send-email', async (req, res) => {
       }>,
     }
 
-    const sent = await sendOperationEmail(to, opForEmail)
-    if (!sent) {
-      res.status(503).json({ message: 'Servidor de correo (SMTP) no configurado. Define SMTP_HOST, SMTP_USER, SMTP_PASS en las variables de entorno.' })
+    const sent = await sendOperationEmail(to, opForEmail, { trigger: 'manual', companyId })
+    if (!sent.ok) {
+      // El mensaje es fijo en español: nunca se devuelve el texto del proveedor.
+      res.status(httpStatusForSend(sent.error.code, sent.error.kind)).json({ message: sent.error.message, code: sent.error.code })
       return
     }
 
@@ -2167,7 +2170,7 @@ operationsRouter.post('/:trackingCode/send-email', async (req, res) => {
     res.json({ message: `Registro enviado por correo a ${to}.`, to })
   } catch (err) {
     console.error('[operations] Error al enviar correo:', err)
-    res.status(500).json({ message: err instanceof Error ? err.message : 'No se pudo enviar el correo.' })
+    res.status(500).json({ message: 'No se pudo enviar el correo.' })
   }
 })
 
