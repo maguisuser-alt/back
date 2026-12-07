@@ -12,6 +12,7 @@ import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
 import { rejectMongoOperators } from '../../core/sanitize.js'
 import { requireToken } from './middleware/requireToken.js'
 import { enforceSessionTenant } from './middleware/tenant.js'
+import { emailStartupLine } from '../../core/email/index.js'
 import { requireAdmin } from './middleware/requireAdmin.js'
 import { connectToMongo } from './lib/mongodb.js'
 import { authRouter } from './routes/auth.js'
@@ -139,6 +140,7 @@ function retryMongo() {
 
 /** Inicializa el dominio: barrido de sesiones, conexión, limpieza y WhatsApp. */
 export async function initTrazabilidad(): Promise<void> {
+  try { console.log(emailStartupLine()) } catch { /* el resumen de correo nunca debe impedir el arranque */ }
   // Barrido periódico (cada 10 min): solo acota memoria de sesiones.
   setInterval(() => {
     const removed = sweepExpiredSessions()

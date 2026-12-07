@@ -1,191 +1,144 @@
-import nodemailer from 'nodemailer'
-import { routeItems, totals, type SummaryLocation } from './operation-summary.js'
+/**
+ * Fachada de correo del Tracer. El transporte vive en `core/email`; aquí solo se
+ * decide QUÉ se envía (plantilla, adjuntos, clave de idempotencia).
+ * `sendOperationEmail` NUNCA rechaza: devuelve un SendEmailResult.
+ */
+import { createHash } from 'node:crypto'
+import { getEmailCapabilities, messageFor, sendEmail } from '../../../core/email/index.js'
+import type { EmailAttachment, SendEmailOptions, SendEmailResult } from '../../../core/email/index.js'
 import { safeFetch } from './safe-url.js'
+import { operationReportTemplate, type OperationEmailData } from './email-templates/operation-report.js'
 
-const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+export type { OperationEmailData } from './email-templates/operation-report.js'
 
-/**
- * Configura el transporte SMTP a partir de variables de entorno.
- * Si no hay SMTP configurado, devuelve null y el envío se omite.
- */
-function createTransporter() {
-  const host = process.env.SMTP_HOST
-  const port = Number(process.env.SMTP_PORT ?? 587)
-  const user = process.env.SMTP_USER
-  const pass = process.env.SMTP_PASS
+const MAX_FILE_BYTES = 10 * 1024 * 1024
+const DOWNLOAD_BUDGET_MS = 20_000
+const DEFAULT_ATTACHMENT_BUDGET = 10 * 1024 * 1024
 
-  if (!host || !user || !pass) return null
+export type OperationEmailCtx = { trigger: 'manual' | 'auto'; companyId?: string }
 
-  return nodemailer.createTransport({
-    host,
-    port,
-    secure: port === 465,
-    auth: { user, pass },
-  })
+/** Presupuestos de tiempo por llamador (plan §8.4). */
+export const SEND_OPTIONS: Record<'manual' | 'auto', SendEmailOptions> = {
+  manual: { maxAttempts: 2, timeoutMs: 8000, deadlineMs: 14000 },
+  auto: { maxAttempts: 3, timeoutMs: 15000, deadlineMs: 45000 },
 }
 
-export type OperationEmailData = {
-  trackingCode: string
-  operationType: string
-  vehiclePlate?: string
-  operatorName: string
-  createdAt?: string
-  completedAt?: string
-  /** Punto de origen y punto final (o lugar) del registro. */
-  locationName?: string
-  isTransfer?: boolean
-  origin?: SummaryLocation | null
-  destination?: SummaryLocation | null
-  photos: Array<{ driveUrl?: string; comment?: string; stepName?: string; mediaType?: 'image' | 'audio' | 'document'; fileName?: string; mimeType?: string }>
-  products: Array<{
-    productCode: string
-    labelData?: { descripcion?: string }
-    photos: Array<{ driveUrl?: string; comment?: string }>
-  }>
-}
-
-type EmailAttachment = { filename: string; content: string } // content = base64
-
-function buildOperationHtml(op: OperationEmailData): string {
-  const fmt = (iso?: string) =>
-    iso ? new Date(iso).toLocaleString('es-CO', { timeZone: 'America/Bogota' }) : ''
-  const inicio = fmt(op.createdAt)
-  const fin = op.completedAt ? fmt(op.completedAt) : ''
-
-  const items = (op.photos ?? []).filter((p) => p.driveUrl && /^https?:\/\//.test(p.driveUrl))
-
-  // Solo imágenes se incrustan como <img>.
-  const photoCards = items
-    .filter((p) => !p.mediaType || p.mediaType === 'image')
-    .map((p) => {
-      const caption = (p.comment ?? p.stepName ?? '').trim()
-      return `<div style="margin-bottom:12px"><img src="${p.driveUrl}" alt="foto" style="max-width:100%;border-radius:8px" />${caption ? `<p style="margin:4px 0 0;font-size:13px;color:#555">${caption}</p>` : ''}</div>`
-    })
-    .join('')
-
-  // Audios y documentos: se listan como adjuntos con enlace de descarga.
-  const fileRows = items
-    .filter((p) => p.mediaType === 'audio' || p.mediaType === 'document')
-    .map((p) => {
-      const icon = p.mediaType === 'audio' ? '🎤' : '📄'
-      const name = p.fileName || (p.comment ?? '').trim() || (p.mediaType === 'audio' ? 'Audio' : 'Documento')
-      return `<li style="margin:4px 0"><a href="${p.driveUrl}" style="color:#4f46e5;text-decoration:none">${icon} ${name}</a></li>`
-    })
-    .join('')
-  const filesBlock = fileRows ? `<hr/><h3>Adjuntos</h3><ul style="padding-left:18px;margin:6px 0">${fileRows}</ul>` : ''
-
-  const productCards = (op.products ?? [])
-    .map((prod) => {
-      const sendable = (prod.photos ?? []).filter((p) => p.driveUrl && /^https?:\/\//.test(p.driveUrl))
-      if (sendable.length === 0) return ''
-      const desc = prod.labelData?.descripcion ? `<p style="margin:2px 0;font-size:13px;color:#666">${prod.labelData.descripcion}</p>` : ''
-      const obsList = [...new Set(sendable.map((p) => (p.comment ?? '').trim()).filter(Boolean))]
-      const obs = obsList.length ? `<p style="margin:4px 0;font-size:13px;color:#555">📝 ${obsList.join(' · ')}</p>` : ''
-      const imgs = sendable.map((p) => `<img src="${p.driveUrl}" alt="${prod.productCode}" style="max-width:48%;border-radius:8px;margin:2px" />`).join('')
-      return `<div style="margin-bottom:16px;padding:12px;background:#f9f9f9;border-radius:8px"><h4 style="margin:0 0 4px">📦 ${prod.productCode}</h4>${desc}${obs}<div style="display:flex;flex-wrap:wrap">${imgs}</div></div>`
-    })
-    .filter(Boolean)
-    .join('')
-
-  return `
-    <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;color:#222">
-      <h2 style="border-bottom:2px solid #4f46e5;padding-bottom:8px">📋 Registro ${op.trackingCode}</h2>
-      <p style="margin:4px 0"><strong>Tipo:</strong> ${op.operationType}${op.vehiclePlate ? ` · ${op.vehiclePlate}` : ''}</p>
-      <p style="margin:4px 0"><strong>Operador:</strong> ${op.operatorName}</p>
-      ${routeItems({ ...op, lineaBlanca: op.products }).map((i) => `<p style="margin:4px 0"><strong>${i.label}:</strong> ${esc(i.value)}</p>`).join('')}
-      <p style="margin:4px 0"><strong>Inicio:</strong> ${inicio}${fin ? ` &nbsp; <strong>Finalizado:</strong> ${fin}` : ''}</p>
-      <p style="margin:4px 0"><strong>Fotos:</strong> ${totals({ ...op, lineaBlanca: op.products }).photos} &nbsp; <strong>Productos:</strong> ${(op.products ?? []).length}</p>
-      ${photoCards ? `<hr/><h3>Fotos generales</h3>${photoCards}` : ''}
-      ${productCards ? `<hr/><h3>Productos</h3>${productCards}` : ''}
-      ${filesBlock}
-      <hr/><p style="font-size:12px;color:#999;text-align:center">Enviado desde Ommex Tracer</p>
-    </div>
-  `
+/** Lee el cuerpo con tope; devuelve null si lo supera. */
+async function readCapped(res: Response, max: number): Promise<Buffer | null> {
+  const declared = Number(res.headers.get('content-length') ?? 0)
+  if (declared > max) return null
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer())
+    return buf.length > max ? null : buf
+  }
+  const reader = res.body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.length
+    if (total > max) { await reader.cancel().catch(() => {}); return null }
+    chunks.push(Buffer.from(value))
+  }
+  return Buffer.concat(chunks)
 }
 
 /**
- * Envía un correo por la API HTTP de Resend (puerto 443). Funciona en entornos
- * donde el SMTP saliente está bloqueado (p. ej. Render free).
- * Acepta varios destinatarios separados por coma.
+ * Descarga audios y documentos del registro como adjuntos hasta agotar el
+ * presupuesto de bytes; lo que no cabe (o falla, o tarda) va como enlace.
  */
-/**
- * Descarga los audios y documentos del registro y los devuelve como adjuntos
- * (base64) para enviarlos como ARCHIVOS en el correo. Omite los que fallen.
- */
-async function collectAttachments(op: OperationEmailData): Promise<EmailAttachment[]> {
+export async function collectAttachments(
+  op: OperationEmailData,
+  budgetBytes: number,
+  fetchFn: typeof safeFetch = safeFetch,
+): Promise<{ attachments: EmailAttachment[]; links: Array<{ name: string; url: string }> }> {
   const files = (op.photos ?? []).filter(
     (p) => (p.mediaType === 'audio' || p.mediaType === 'document') && p.driveUrl && /^https?:\/\//.test(p.driveUrl),
   )
-  const out: EmailAttachment[] = []
+  const attachments: EmailAttachment[] = []
+  const links: Array<{ name: string; url: string }> = []
+  const signal = AbortSignal.timeout(DOWNLOAD_BUDGET_MS)
+  let remaining = budgetBytes
   for (const f of files) {
+    const url = f.driveUrl as string
+    const urlName = url.split('/').pop()?.split('?')[0] || ''
+    const filename = f.fileName || urlName || (f.mediaType === 'audio' ? 'audio' : 'documento')
+    let buf: Buffer | null = null
     try {
-      // Validación SSRF: solo URLs públicas https, redirecciones validadas (QA-08).
-      const r = await safeFetch(f.driveUrl as string)
-      if (!r || !r.ok) continue
-      const declared = Number(r.headers.get('content-length') ?? 0)
-      if (declared > 25 * 1024 * 1024) continue
-      const buf = Buffer.from(await r.arrayBuffer())
-      // Límite defensivo por adjunto (~25MB) para no exceder límites del proveedor.
-      if (buf.length > 25 * 1024 * 1024) continue
-      const urlName = (f.driveUrl as string).split('/').pop()?.split('?')[0] || ''
-      const filename = f.fileName || urlName || (f.mediaType === 'audio' ? 'audio' : 'documento')
-      out.push({ filename, content: buf.toString('base64') })
-    } catch { /* omite el adjunto que falle */ }
+      if (!signal.aborted) {
+        const r = await fetchFn(url, { signal })
+        if (r && r.ok) buf = await readCapped(r, Math.min(MAX_FILE_BYTES, remaining))
+      }
+    } catch { buf = null }
+    if (buf) {
+      remaining -= buf.length
+      attachments.push({ filename, content: buf, ...(f.mimeType ? { contentType: f.mimeType } : {}) })
+    } else {
+      links.push({ name: filename, url })
+    }
   }
-  return out
+  return { attachments, links }
 }
 
-async function sendWithResend(to: string, subject: string, html: string, text: string, attachments: EmailAttachment[]): Promise<boolean> {
-  const apiKey = process.env.RESEND_API_KEY
-  if (!apiKey) return false
-  const from = process.env.RESEND_FROM ?? process.env.SMTP_FROM ?? 'Klock <onboarding@resend.dev>'
-  const recipients = to.split(',').map((s) => s.trim()).filter(Boolean)
-  if (recipients.length === 0) return false
-
-  const body: Record<string, unknown> = { from, to: recipients, subject, html, text }
-  if (attachments.length > 0) body.attachments = attachments
-
-  const res = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  if (!res.ok) {
-    const detail = await res.text().catch(() => '')
-    throw new Error(`Resend respondió ${res.status}: ${detail.slice(0, 300)}`)
+function idempotencyKeyFor(to: string, op: OperationEmailData, ctx: OperationEmailCtx, nowMs = Date.now()): string {
+  const code = String(op.trackingCode).replace(/[^A-Za-z0-9_.-]/g, '_')
+  if (ctx.trigger === 'auto') {
+    return `auto:${code}:${String(op.completedAt ?? 'sin-fecha').replace(/[^A-Za-z0-9_.-]/g, '')}`.slice(0, 128)
   }
-  return true
+  const recipients = to.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean).sort().join(',')
+  const h = createHash('sha1').update(recipients).digest('hex').slice(0, 12)
+  return `manual:${code}:${h}:${Math.floor(nowMs / 120_000)}`.slice(0, 128)
 }
 
 /**
- * Envía un registro completo por correo electrónico.
- * Prioriza Resend (API HTTP). Si no hay RESEND_API_KEY, cae a SMTP.
- * @returns true si se envió, false si no hay ningún proveedor configurado.
+ * Envía un registro por correo. `to` admite varias direcciones separadas por comas.
+ * Nunca rechaza.
  */
-export async function sendOperationEmail(to: string, op: OperationEmailData): Promise<boolean> {
-  const subject = `Registro ${op.trackingCode} — ${op.operationType}${op.vehiclePlate ? ` · ${op.vehiclePlate}` : ''}`
-  const html = buildOperationHtml(op)
-  const route = routeItems({ ...op, lineaBlanca: op.products }).map((i) => `${i.label}: ${i.value}`).join('\n')
-  const text = `Registro ${op.trackingCode}\nTipo: ${op.operationType}\nOperador: ${op.operatorName}${route ? `\n${route}` : ''}`
-
-  // Audios y documentos se envían como ARCHIVOS adjuntos.
-  const attachments = await collectAttachments(op)
-
-  // 1. Resend (recomendado; funciona aunque el SMTP saliente esté bloqueado).
-  if (process.env.RESEND_API_KEY) {
-    return await sendWithResend(to, subject, html, text, attachments)
+export async function sendOperationEmail(to: string, op: OperationEmailData, ctx: OperationEmailCtx): Promise<SendEmailResult> {
+  const started = Date.now()
+  try {
+    const budget = getEmailCapabilities()?.maxAttachmentBytes ?? DEFAULT_ATTACHMENT_BUDGET
+    const { attachments, links } = await collectAttachments(op, budget)
+    const rendered = operationReportTemplate({ ...op, attachmentLinks: links })
+    const company = ctx.companyId && /^[A-Za-z0-9_-]{1,50}$/.test(ctx.companyId) ? ctx.companyId : undefined
+    return await sendEmail(
+      {
+        category: ctx.trigger === 'auto' ? 'tracer.operation-auto' : 'tracer.operation-report',
+        to,
+        subject: rendered.subject,
+        html: rendered.html,
+        text: rendered.text,
+        attachments,
+        idempotencyKey: idempotencyKeyFor(to, op, ctx),
+        ...(company ? { tags: { company } } : {}),
+      },
+      SEND_OPTIONS[ctx.trigger],
+    )
+  } catch (err) {
+    console.error('[email] error inesperado al preparar el correo del registro:', err instanceof Error ? err.name : 'error')
+    return {
+      ok: false, provider: null, attempts: 0, durationMs: Date.now() - started, fallbackUsed: false,
+      error: { code: 'UNKNOWN', kind: 'retryable', message: messageFor('UNKNOWN') },
+    }
   }
+}
 
-  // 2. Fallback a SMTP (nodemailer).
-  const transporter = createTransporter()
-  if (!transporter) return false
-  await transporter.sendMail({
-    from: process.env.SMTP_FROM ?? process.env.SMTP_USER,
-    to,
-    subject,
-    text,
-    html,
-    attachments: attachments.map((a) => ({ filename: a.filename, content: Buffer.from(a.content, 'base64') })),
-  })
-  return true
+/**
+ * Envío automático en segundo plano (al completar un registro). No devuelve promesa
+ * y no puede producir `unhandledRejection`: todo error se registra.
+ */
+export function sendOperationEmailInBackground(
+  to: string,
+  op: OperationEmailData,
+  ctx: Omit<OperationEmailCtx, 'trigger'> = {},
+  send: typeof sendOperationEmail = sendOperationEmail,
+): void {
+  try {
+    void Promise.resolve(send(to, op, { ...ctx, trigger: 'auto' }))
+      .then((r) => { if (!r.ok) console.warn('[operations] correo automático no enviado:', r.error.code) })
+      .catch(() => console.error('[operations] correo automático: error inesperado'))
+  } catch {
+    console.error('[operations] correo automático: error inesperado')
+  }
 }
