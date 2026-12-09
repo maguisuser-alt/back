@@ -69,7 +69,7 @@ Servicio común en `src/core/email/` (`sendEmail` nunca rechaza y devuelve `{ ok
 **Configurar Brevo en Render (gratis, sin dominio propio).** Hacerlo en **los dos** servicios de Render:
 
 1. En Brevo (plan Free): *Senders*, agrega y confirma un buzón dedicado; en *SMTP & API* crea una clave de API v3; en la seguridad de la cuenta desactiva el bloqueo por IP autorizadas (Render no tiene IP fija).
-2. En Render, *Environment*: `EMAIL_PROVIDER=brevo`, `BREVO_API_KEY` (secreto), `EMAIL_FROM=Ommex Notificaciones <buzon-verificado@ejemplo.com>` y, opcional, `EMAIL_REPLY_TO`. Respaldo opcional: `EMAIL_FALLBACK_PROVIDER=mailjet`, `MAILJET_API_KEY`, `MAILJET_SECRET_KEY`.
+2. En Render, *Environment*: `EMAIL_PROVIDER=brevo`, `BREVO_API_KEY` (secreto), `EMAIL_FROM=Klock <buzon-verificado@ejemplo.com>` (el nombre antes de `<` es el que ve quien recibe el correo) y, opcional, `EMAIL_REPLY_TO`. Respaldo opcional: `EMAIL_FALLBACK_PROVIDER=mailjet`, `MAILJET_API_KEY`, `MAILJET_SECRET_KEY`.
 3. Sin `EMAIL_PROVIDER` ni claves nuevas, el comportamiento no cambia: si existe `RESEND_API_KEY` se sigue usando Resend (el remitente sale de `EMAIL_FROM` o `RESEND_FROM`; ya no hay `onboarding@resend.dev` implícito).
 
 **Probar en local sin enviar nada.** Sin variables de correo y fuera de producción se usa `console`: el correo se imprime en la consola (destinatarios enmascarados). Con `EMAIL_PROVIDER=file` se guardan `.html`, `.txt` y `.json` en `EMAIL_FILE_DIR` (por defecto `./tmp/emails`). `EMAIL_REDIRECT_TO=qa@ejemplo.com` desvía todo envío real a esa dirección con el prefijo `[PRUEBA]`.
