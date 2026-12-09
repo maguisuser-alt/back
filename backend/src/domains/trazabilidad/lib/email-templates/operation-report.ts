@@ -107,5 +107,5 @@ export const operationReportTemplate = defineTemplate<OperationReportParams>({
   title: (p) => `Registro ${oneLine(p.trackingCode)}`,
   html: body,
   text,
-  footer: 'Enviado desde Ommex Tracer',
+  footer: 'Enviado desde Klock Tracer',
 })

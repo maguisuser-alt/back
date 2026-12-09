@@ -100,7 +100,7 @@ function resolveFrom(p: EmailProviderName, env: Env): { raw?: string; variable?:
     const v = trim(env.SMTP_FROM) ?? trim(env.SMTP_USER)
     if (v) return { raw: v, variable: trim(env.SMTP_FROM) ? 'SMTP_FROM' : 'SMTP_USER', legacy: true }
   }
-  if (p === 'console' || p === 'file') return { raw: 'Ommex (local) <no-reply@localhost.localdomain>', legacy: false }
+  if (p === 'console' || p === 'file') return { raw: 'Klock (local) <no-reply@localhost.localdomain>', legacy: false }
   return { legacy: false }
 }
 

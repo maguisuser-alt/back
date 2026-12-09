@@ -36,7 +36,7 @@ test('test: 200 con el adaptador console y el correo aparece en consola', async 
   assert.equal(r.body.provider, 'console')
   assert.equal(r.body.serverRole, 'relay')
   assert.equal(r.body.attempts, 1)
-  assert.ok(lines.some((l) => l.includes('Correo de prueba de Ommex')))
+  assert.ok(lines.some((l) => l.includes('Correo de prueba de Klock')))
 })
 
 test('test: dryRun verifica configuración sin enviar ni consumir el límite', async () => {
