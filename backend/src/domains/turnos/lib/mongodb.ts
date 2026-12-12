@@ -11,6 +11,7 @@
 import type { Collection, Db, Document } from 'mongodb'
 import { getDb as coreDb, closeMongo as coreClose } from '../../../core/mongo.js'
 import type {
+  AccessAuditDoc,
   AcademicCourse,
   AcademicEvent,
   AcademicGroup,
@@ -61,6 +62,7 @@ export const getUserInvitationsCollection = () => col<UserInvitation>('userInvit
 export const getHorasTurnoCollection = () => col<HorasTurnoRecord>('horasTurno')
 export const getFacturasCollection = () => col<Factura>('facturas')
 export const getGroupsCollection = () => col<OperationGroup>('groups')
+export const getAccessAuditCollection = () => col<AccessAuditDoc>('accessAudit')
 
 /**
  * Crea (idempotente) los índices que aceleran las consultas más frecuentes.

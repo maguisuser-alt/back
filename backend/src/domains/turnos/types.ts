@@ -639,6 +639,39 @@ export type AccessOverrides = {
   updatedByUserId: string
 }
 
+/** Auditoría de cambios de permisos y de rol (colección `accessAudit`). Sin IP (minimización, Ley 1581). */
+export type AccessAuditDoc = {
+  id: string
+  companyId: string
+  action: 'access.update' | 'access.clear' | 'role.update'
+  actorUserId: string
+  actorName?: string
+  targetUserId: string
+  targetName?: string
+  before: AccessOverrides | { role: string } | null
+  after: AccessOverrides | { role: string } | null
+  at: string               // ISO
+}
+
+export type ProductAccessView = { enforced: false } | { enforced: true; allowed: boolean; level: 'view' | 'edit' | 'full' }
+
+/** Respuesta de GET/PUT /users/:id/access. */
+export type UserAccessView = {
+  userId: string
+  nombreCompleto: string
+  role: UserRole
+  cargo: string
+  positionId?: string
+  companyModules: AccessModule[]
+  base: { allowedModules: AccessModule[]; permissionLevels: Record<string, PermissionLevel> }
+  overrides: AccessOverrides | null
+  effective: { allowedModules: AccessModule[]; permissionLevels: Record<string, PermissionLevel> }
+  enforcedProducts: { trazabilidad: ProductAccessView; academia: ProductAccessView }
+  editable: boolean
+  notEditableReason?: 'TARGET_IS_ADMIN' | 'SELF'
+  ignored?: AccessModule[]
+}
+
 // ── Solicitud de turno (ADR 0005) ────────────────────────────────────────────
 
 export type TurnRequestStatus = 'enviada' | 'aceptada' | 'rechazada' | 'vencida' | 'cancelada'
