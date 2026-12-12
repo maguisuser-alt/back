@@ -446,6 +446,17 @@ export type AcademiaModule =
 
 export type AccessModule = EmpresaModule | AcademiaModule
 
+/** Lista en tiempo de ejecución de todos los módulos conocidos (validación de overrides). */
+export const ALL_ACCESS_MODULES: readonly AccessModule[] = [
+  'dashboard', 'turnos-fijos', 'turnos-rotativos', 'horas-extras-recargos', 'geolocalizacion',
+  'permisos-ausencias', 'biometria-facial', 'teletrabajo', 'facturacion', 'informes', 'configuracion',
+  'trazabilidad', 'academia', 'whatsapp-turnos', 'crear-cargos', 'crear-ubicaciones', 'invitar-empleados',
+  'editar-empleados', 'eliminar-empleados', 'editar-turnos', 'eliminar-turnos',
+  'asistencia-clase', 'codigo-qr', 'asistencia-docente', 'porcentaje-asistencia', 'justificaciones',
+  'alertas-inasistencia', 'eventos-talleres', 'gestionar-cursos', 'gestionar-asignaturas',
+  'gestionar-grupos-academicos', 'confirmar-asistencia-clase', 'registrar-ingreso', 'validar-ingresos',
+]
+
 export type StoredWebAuthnCredential = {
   id: string
   publicKey: number[]
@@ -613,7 +624,73 @@ export type User = {
     titulo?: string
     especialidad?: string
   }
+  /** Permisos por usuario sobre el cargo (opcional; ver ADR 0006). Los admin lo ignoran. */
+  accessOverrides?: AccessOverrides
   createdAt: string
+}
+
+/** Ajustes de permisos de un usuario concreto, aplicados sobre los de su cargo. */
+export type AccessOverrides = {
+  grant?: AccessModule[]                                   // añade (∩ módulos de la empresa)
+  deny?: AccessModule[]                                    // quita (gana sobre grant, cargo y módulos globales)
+  levels?: Partial<Record<AccessModule, PermissionLevel>>  // 'none' | 'view' | 'edit' | 'full'
+  version: number                                          // concurrencia optimista (1, 2, …)
+  updatedAt: string
+  updatedByUserId: string
+}
+
+// ── Solicitud de turno (ADR 0005) ────────────────────────────────────────────
+
+export type TurnRequestStatus = 'enviada' | 'aceptada' | 'rechazada' | 'vencida' | 'cancelada'
+export type TurnRequestVia = 'whatsapp' | 'correo' | 'enlace' | 'app' | 'supervisor'
+export type TurnRequestChannelName = 'whatsapp' | 'correo'
+
+export type TurnRequestChannelState = {
+  status: 'pendiente' | 'enviando' | 'enviado' | 'fallido' | 'omitido'
+  attempts: number              // 0..3
+  nextAttemptAt?: string        // ISO; backoff 1 → 5 → 15 min
+  claimedAt?: string            // reclamo para que dos servidores no envíen lo mismo
+  sentAt?: string
+  messageId?: string            // id de WhatsApp o de Brevo
+  error?: string                // mensaje saneado (≤ 200), sin datos personales
+}
+
+export type TurnRequestEvent = {
+  at: string
+  type: 'enviada' | 'reenviada' | 'recordatorio' | 'aceptada' | 'rechazada' | 'vencida'
+      | 'cancelada' | 'canal_fallido' | 'respuesta_ambigua' | 'remitente_no_coincide' | 'ayuda'
+  via?: TurnRequestVia
+  byUserId?: string
+  note?: string                 // ≤ 200
+}
+
+export type TurnRequest = {
+  id: string                    // 'treq_' + 12 caracteres base62 (no es secreto)
+  status: TurnRequestStatus
+  attempt: number               // 1 al enviar; +1 en cada reenvío
+  sentAt: string
+  sentByUserId: string
+  sentByUserName?: string
+  expiresAt: string             // ISO UTC
+  reminderAt?: string           // ausente si la ventana es menor de 2 h
+  reminderSentAt?: string
+  respondedAt?: string
+  respondedVia?: TurnRequestVia
+  respondedByUserId?: string
+  onBehalf?: boolean            // respuesta registrada por un supervisor
+  late?: boolean                // respuesta desde la app después de vencer
+  reason?: string               // motivo de rechazo (3..500)
+  cancelReason?: 'manual' | 'reasignado' | 'horario_cambiado' | 'reenviada'
+  message?: string              // plantilla editada en el envío (≤ 1000), opcional
+  channels: {
+    whatsapp?: TurnRequestChannelState
+    correo?: TurnRequestChannelState
+    enlace?: { sharedManually: boolean }
+  }
+  waTo?: string                 // dígitos normalizados del destino (normalizePhone)
+  waMessageId?: string          // id del mensaje con botones (para el mensaje citado)
+  supervisorNotice?: { status: 'pendiente' | 'enviando' | 'enviado' | 'omitido'; sentAt?: string; claimedAt?: string }
+  events: TurnRequestEvent[]    // se recorta a los 30 más recientes
 }
 
 export type TurnNovedad = {
@@ -647,6 +724,8 @@ export type Turn = {
   confirmedAt?: string                // Fecha/hora de confirmación
   reminderSentAt?: string             // Cuándo se envió el recordatorio por WhatsApp (evita duplicados)
   novedades?: TurnNovedad[]           // Reportes de novedades del supervisor
+  /** Solicitud de turno con respuesta (opcional; turnos viejos no la tienen). Solo la modifica lib/turn-requests. */
+  request?: TurnRequest
   attendance?: TurnAttendance
   createdAt: string
   updatedAt: string

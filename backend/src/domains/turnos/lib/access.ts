@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction } from 'express'
 import type { AccessModule, CompanySettings, CompanyType, DatabaseSchema, PermissionLevel, User } from '../types.js'
 import { defaultPermissionsByRole } from '../types.js'
 import { readDatabase } from './database.js'
+import { applyOverridesToLevels, applyOverridesToModules, hasOverrides } from './access-overrides.js'
 
 // ── Módulos por defecto según tipo de gestión ──────────────────────────
 
@@ -84,6 +85,16 @@ export function resolveCompanyIdForUser(db: DatabaseSchema, user: User | undefin
  * 3. Permisos específicos del cargo (Position) si están definidos
  */
 export function resolveAllowedModules(db: DatabaseSchema, user: User): AccessModule[] {
+  const base = resolveBaseAllowedModules(db, user)
+  // Sin overrides (o admin) el resultado es EXACTAMENTE el de siempre.
+  if (!hasOverrides(user)) return base
+  const company = db.companies.find((c) => c.id === user.companyId)
+  const companyModules = company?.enabledModules ?? getDefaultModulesByType(company?.tipo ?? 'empresa')
+  return applyOverridesToModules(base, user.accessOverrides, companyModules)
+}
+
+/** Módulos según el cargo o el rol, SIN los overrides por usuario. */
+export function resolveBaseAllowedModules(db: DatabaseSchema, user: User): AccessModule[] {
   const company = db.companies.find((c) => c.id === user.companyId)
   const companyType = company?.tipo ?? 'empresa'
   const companyModules = company?.enabledModules ?? getDefaultModulesByType(companyType)
@@ -140,6 +151,13 @@ export function resolveAllowedModules(db: DatabaseSchema, user: User): AccessMod
  */
 export function resolvePermissionLevels(db: DatabaseSchema, user: User): Record<string, PermissionLevel> {
   const modules = resolveAllowedModules(db, user)
+  const levels = resolveBasePermissionLevels(db, user, modules)
+  if (!hasOverrides(user)) return levels
+  return applyOverridesToLevels(levels, user.accessOverrides, modules)
+}
+
+/** Niveles por defecto (rol / cargo) para `modules`, SIN los niveles explícitos de los overrides. */
+export function resolveBasePermissionLevels(db: DatabaseSchema, user: User, modules: AccessModule[]): Record<string, PermissionLevel> {
   const levels: Record<string, PermissionLevel> = {}
 
   // Admin: full en todo

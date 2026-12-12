@@ -26,6 +26,8 @@ export type EmailCategory =
   | 'tracer.operation-auto'
   | 'turnos.password-reset'
   | 'turnos.welcome'
+  | 'turnos.turn-request'
+  | 'turnos.turn-request-update'
   | 'academia.invitation'
 
 export interface EmailMessage {
