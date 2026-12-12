@@ -287,7 +287,10 @@ export async function createTurn(turn: Omit<Turn, 'id'>) {
 
 export async function updateTurn(turn: Turn) {
   const col = await getTurnsCollection()
-  await col.updateOne({ id: turn.id }, { $set: turn as any })
+  // `request` NO se escribe aquí: lo modifica solo lib/turn-requests con actualizaciones
+  // condicionales, así un $set del documento completo no pisa una respuesta concurrente (R8).
+  const { request: _request, ...rest } = turn
+  await col.updateOne({ id: turn.id }, { $set: rest as any })
   return turn
 }
 

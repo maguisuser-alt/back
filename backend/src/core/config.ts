@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto'
+import { createHmac, hkdfSync } from 'node:crypto'
 /**
  * Configuración central de secretos.
  *
@@ -72,4 +72,19 @@ export function isLegacyTracerSessionEnabled(): boolean {
  */
 export function getInternalServiceKey(): string {
   return createHmac('sha256', getJwtSecret()).update('ommex-internal-service-v1').digest('base64url')
+}
+
+/**
+ * Clave (32 bytes) para derivar los tokens de los enlaces públicos de solicitud
+ * de turno (ADR 0005): HKDF-SHA256 de JWT_SECRET con info fija. Los dos
+ * servidores comparten JWT_SECRET, así que derivan el mismo token. Rotar
+ * JWT_SECRET invalida los enlaces vigentes.
+ */
+export function getTurnRequestLinkKey(): Buffer {
+  return Buffer.from(hkdfSync('sha256', getJwtSecret(), Buffer.alloc(0), 'klock-turn-request-link', 32))
+}
+
+/** Interruptor general de solicitudes de turno (por defecto encendido). */
+export function isTurnRequestsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.TURN_REQUESTS_ENABLED ?? 'true').trim().toLowerCase() !== 'false'
 }
