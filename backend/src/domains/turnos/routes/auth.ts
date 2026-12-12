@@ -4,6 +4,7 @@ import { signToken } from '../lib/auth.js'
 import { requireAuth } from '../middleware/auth.js'
 import { getCompaniesCollection, getPositionsCollection, getUsersCollection } from '../lib/mongodb.js'
 import { getDefaultModulesByType, getDefaultSettings, resolveAllowedModules, resolvePermissionLevels } from '../lib/access.js'
+import { hasOverrides } from '../lib/access-overrides.js'
 import {
   createCompany,
   createUser,
@@ -172,6 +173,8 @@ authRouter.post('/login', async (request, response) => {
         positionId: user.positionId,
         allowedModules: resolveAllowedModules(db, user),
         permissionLevels: resolvePermissionLevels(db, user),
+        // Solo cuando aplica: así los usuarios sin overrides reciben exactamente lo de siempre.
+        ...(hasOverrides(user) ? { accessOverridden: true } : {}),
       },
     })
   } catch (error) {
@@ -232,6 +235,7 @@ authRouter.get('/session', requireAuth, async (request, response) => {
         positionId: user.positionId,
         allowedModules,
         permissionLevels,
+        ...(hasOverrides(user) ? { accessOverridden: true } : {}),
       },
       company: company
         ? { id: company.id, nombre: company.nombre, tipo: company.tipo, activa: company.activa !== false, enabledModules: company.enabledModules ?? [] }

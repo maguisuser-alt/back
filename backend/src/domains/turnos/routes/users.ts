@@ -1,9 +1,13 @@
 import { Router } from 'express'
+import { randomUUID } from 'node:crypto'
+import { invalidateKlockAccess } from '../lib/klock-access.js'
 import { createUser, createUserInvitation, readDatabase, updateUser, deleteUser } from '../lib/database.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { resolveAllowedModules } from '../lib/access.js'
 import { invalidateAccess } from '../lib/access-cache.js'
-import { canManageUsers, checkStatusChange, publicUser } from '../lib/user-admin.js'
+import { canManageUsers, checkRoleChange, checkStatusChange, publicUser } from '../lib/user-admin.js'
+import { getAccessAuditCollection } from '../lib/mongodb.js'
+import { createUserAccessRouter } from './user-access.js'
 
 export const usersRouter = Router()
 
@@ -12,6 +16,9 @@ usersRouter.use(requireAuth)
 // Supervisor can read users, create invitations. Admin can do everything.
 const adminOnly = requireRole(['admin'])
 const adminOrSupervisor = requireRole(['admin', 'supervisor'])
+
+// Permisos por usuario (solo admin; ver routes/user-access.ts y ADR 0006).
+usersRouter.use('/:userId/access', createUserAccessRouter())
 
 usersRouter.get('/', adminOrSupervisor, async (request, response) => {
   const db = await readDatabase()
@@ -262,7 +269,25 @@ usersRouter.patch('/:userId', adminOnly, async (request, response) => {
     const check = checkStatusChange({ actor: actor ?? { id: request.authUser!.userId, role: 'admin' }, target: user, activa: Boolean(activa), activeAdmins })
     if (!check.ok) { response.status(check.status).json({ message: check.message }); return }
   }
-  if (role !== undefined)           user.role           = role
+  // Cambio de rol: se valida (rol del tipo de empresa, no el propio, no el último admin) y se audita.
+  let roleAudit: { before: string; after: string } | null = null
+  if (role !== undefined) {
+    const actor = db.users.find((u) => u.id === request.authUser!.userId)
+    const company = db.companies.find((c) => c.id === companyId)
+    const activeAdmins = db.users.filter((u) => u.companyId === companyId && u.role === 'admin' && u.activa !== false).length
+    const roleCheck = checkRoleChange({
+      actor: actor ?? { id: request.authUser!.userId },
+      target: user,
+      newRole: role,
+      companyType: company?.tipo ?? 'empresa',
+      activeAdmins,
+    })
+    if (!roleCheck.ok) { response.status(roleCheck.status).json({ code: roleCheck.code, message: roleCheck.message }); return }
+    if (roleCheck.changed) {
+      roleAudit = { before: user.role, after: role }
+      user.role = role
+    }
+  }
   if (activa !== undefined)         user.activa         = Boolean(activa)
 
   // Al cambiar positionId, actualiza automáticamente el cargo con el nombre de la posición
@@ -280,6 +305,26 @@ usersRouter.patch('/:userId', adminOnly, async (request, response) => {
 
   await updateUser(user)
   invalidateAccess({ userId: user.id })
+  if (roleAudit) {
+    invalidateKlockAccess(user.id)
+    try {
+      const actor = db.users.find((u) => u.id === request.authUser!.userId)
+      await (await getAccessAuditCollection()).insertOne({
+        id: `audit-${randomUUID()}`,
+        companyId,
+        action: 'role.update',
+        actorUserId: request.authUser!.userId,
+        actorName: actor?.nombreCompleto,
+        targetUserId: user.id,
+        targetName: user.nombreCompleto,
+        before: { role: roleAudit.before },
+        after: { role: roleAudit.after },
+        at: new Date().toISOString(),
+      } as never)
+    } catch (error) {
+      console.error('[users] No se pudo escribir la auditoría del cambio de rol:', error instanceof Error ? error.message : 'error')
+    }
+  }
   response.json(publicUser(user))
 })
 
