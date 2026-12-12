@@ -4,6 +4,9 @@ import { createTurn, deleteTurn, readDatabase, updateTurn } from '../lib/databas
 import { getHorasTurnoCollection, getLocationsCollection, getTurnsCollection, getUsersCollection } from '../lib/mongodb.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import type { Turn, TurnStatus, User } from '../types.js'
+import { cancelPendingRequestForTurn, purgeRequestTokens } from '../lib/turn-requests.js'
+import { applyTurnStatusChange, syncRequestAfterStatus } from '../lib/turn-status.js'
+import { mongoTurnRequestRepo } from '../lib/turn-requests-mongo.js'
 
 export const turnsRouter = Router()
 
@@ -169,6 +172,8 @@ turnsRouter.patch('/:turnId', async (request, response) => {
     response.status(404).json({ message: 'Turno no encontrado.' })
     return
   }
+  const previousFecha = turn.fecha
+  const previousHora = turn.hora
 
   // No permite editar turnos ya finalizados
   if (turn.estado === 'finalizado') {
@@ -203,6 +208,13 @@ turnsRouter.patch('/:turnId', async (request, response) => {
   await updateTurn(turn)
   if (horarioCambio) {
     await (await getTurnsCollection()).updateOne({ id: turn.id } as any, { $unset: { reminderSentAt: '' } } as any)
+  }
+  // Si cambió de verdad la fecha u hora, la solicitud vigente deja de valer.
+  if (turn.request && (turn.fecha !== previousFecha || turn.hora !== previousHora)) {
+    const cancelled = await cancelPendingRequestForTurn(mongoTurnRequestRepo, {
+      turnId: turn.id, companyId, reason: 'horario_cambiado', byUserId: request.authUser!.userId,
+    })
+    if (cancelled?.request) turn.request = cancelled.request
   }
 
   response.json(turn)
@@ -241,10 +253,18 @@ turnsRouter.patch('/:turnId/assign', async (request, response) => {
     return
   }
 
+  const assigneeChanged = turn.assignedToUserId !== assignedToUserId
   turn.assignedToUserId = assignedToUserId
+  turn.assignedToUserName = operativo.nombreCompleto  // H10: antes quedaba el nombre del asignado anterior (o vacío)
   turn.estado = 'asignado'
   turn.updatedAt = new Date().toISOString()
   await updateTurn(turn)
+  if (assigneeChanged && turn.request) {
+    const cancelled = await cancelPendingRequestForTurn(mongoTurnRequestRepo, {
+      turnId: turn.id, companyId, reason: 'reasignado', byUserId: request.authUser!.userId,
+    })
+    if (cancelled?.request) turn.request = cancelled.request
+  }
 
   response.json(turn)
 })
@@ -308,64 +328,34 @@ turnsRouter.patch('/:turnId/status', async (request, response) => {
     || userModules.includes('geolocalizacion' as any)
     || userModules.includes('configuracion' as any)
 
-  // Cualquier usuario de la empresa puede confirmar/rechazar (el frontend controla quién ve el botón)
-  // Solo se bloquea si un operativo intenta cambiar un turno que NO es suyo a un estado distinto de confirmado/rechazado
-  if (role === 'operativo' && !isSupervisorByRole && !canApprove
-    && turn.assignedToUserId !== request.authUser!.userId
-    && !['confirmado', 'rechazado'].includes(estado)) {
-    response.status(403).json({ message: 'Solo puedes actualizar turnos asignados a tu usuario.' })
+  // Autorización (§5.3) y cambio de estado: ver lib/turn-status.ts.
+  const change = applyTurnStatusChange({
+    turn,
+    estado,
+    rejectionReason,
+    novedad,
+    actor: { id: request.authUser!.userId, nombreCompleto: currentUser?.nombreCompleto },
+    isManager: Boolean(canApprove),
+  })
+  if (!change.ok) {
+    response.status(change.status).json({ code: change.code, message: change.message })
     return
   }
 
-  turn.estado = estado
-
-  // Confirmación del supervisor o admin: registra la firma de aprobación
-  // El estado se mantiene en 'en_proceso' — el empleado marca salida para finalizar
-  if (estado === 'confirmado') {
-    // Si el turno YA tiene checkIn (el empleado ya marcó entrada),
-    // esto es una APROBACIÓN del supervisor → registrar firma, mantener en_proceso
-    if (turn.attendance?.checkIn) {
-      turn.confirmedByUserId = request.authUser!.userId
-      turn.confirmedByUserName = currentUser?.nombreCompleto
-      turn.confirmedAt = new Date().toISOString()
-      turn.estado = 'en_proceso'
-    } else {
-      // Si NO tiene checkIn, es el EMPLEADO confirmando que asistirá
-      // El estado pasa a 'confirmado' (confirmó asistencia, esperando hora de entrada)
-      turn.estado = 'confirmado'
-    }
-  }
-
-  // Rechazo: registra motivo y agrega como novedad
-  if (estado === 'rechazado' && rejectionReason) {
-    turn.rejectionReason = rejectionReason.trim()
-    // Agrega como novedad de tipo rechazo
-    const novedadRechazo = {
-      id: `nov-${Date.now()}`,
-      tipo: 'rechazo' as const,
-      descripcion: rejectionReason.trim(),
-      reportadoPor: request.authUser!.userId,
-      reportadoPorNombre: currentUser?.nombreCompleto,
-      createdAt: new Date().toISOString(),
-    }
-    turn.novedades = [...(turn.novedades ?? []), novedadRechazo]
-  }
-
-  // Novedad opcional al confirmar (reporte de observaciones)
-  if (novedad && novedad.trim()) {
-    const novedadRecord = {
-      id: `nov-${Date.now()}`,
-      tipo: (estado === 'confirmado' ? 'ingreso' : 'durante') as 'ingreso' | 'durante' | 'salida' | 'rechazo',
-      descripcion: novedad.trim(),
-      reportadoPor: request.authUser!.userId,
-      reportadoPorNombre: currentUser?.nombreCompleto,
-      createdAt: new Date().toISOString(),
-    }
-    turn.novedades = [...(turn.novedades ?? []), novedadRecord]
-  }
-
-  turn.updatedAt = new Date().toISOString()
   await updateTurn(turn)
+
+  // Sincroniza la solicitud de turno (si la hay) con la respuesta.
+  if (turn.request) {
+    try {
+      const synced = await syncRequestAfterStatus(mongoTurnRequestRepo, {
+        turn, previousEstado: change.previousEstado, estado, decision: change.decision, rejectionReason,
+        actor: { id: request.authUser!.userId, nombreCompleto: currentUser?.nombreCompleto },
+      })
+      if (synced) turn.request = synced
+    } catch (error) {
+      console.warn('[turnos] No se pudo sincronizar la solicitud del turno:', error instanceof Error ? error.message : 'error')
+    }
+  }
 
   response.json(turn)
 })
@@ -493,6 +483,7 @@ turnsRouter.patch('/:turnId/reassign', async (request, response) => {
     return
   }
 
+  const previousAssignee = turn.assignedToUserId
   turn.assignedToUserId  = newWorker.id
   turn.assignedToUserName = newWorker.nombreCompleto
   turn.estado    = 'asignado'
@@ -500,6 +491,12 @@ turnsRouter.patch('/:turnId/reassign', async (request, response) => {
   turn.updatedAt = new Date().toISOString()
 
   await updateTurn(turn)
+  if (turn.request && previousAssignee !== newWorker.id) {
+    const cancelled = await cancelPendingRequestForTurn(mongoTurnRequestRepo, {
+      turnId: turn.id, companyId, reason: 'reasignado', byUserId: request.authUser!.userId,
+    })
+    if (cancelled?.request) turn.request = cancelled.request
+  }
   response.json(turn)
 })
 
@@ -526,6 +523,7 @@ turnsRouter.delete('/:turnId', async (request, response) => {
     return
   }
 
+  await purgeRequestTokens(mongoTurnRequestRepo, turn)
   await deleteTurn(turnId)
   response.status(204).send()
 })
