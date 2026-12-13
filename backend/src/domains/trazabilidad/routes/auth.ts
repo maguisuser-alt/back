@@ -21,6 +21,7 @@ import { isCompanyActive, isUserActive } from '../../turnos/lib/access-cache.js'
 import { getUsersCollection } from '../../turnos/lib/mongodb.js'
 import { createSession, destroySession, INACTIVITY_MS } from '../lib/auth.js'
 import { requireToken } from '../middleware/requireToken.js'
+import { getKlockProductAccess } from '../../turnos/lib/klock-access.js'
 
 export const authRouter = Router()
 
@@ -66,7 +67,7 @@ authRouter.post('/exchange', async (req, res) => {
   if (claims.role === 'root') {
     const companyId = String(requestedCompanyId ?? '').trim() || 'root'
     const { token, expiresInMs } = createSession({ companyId, user: fallbackName || 'root', role: 'root', verified: true })
-    res.json({ token, expiresInMs, inactivityMs: INACTIVITY_MS, companyId, role: 'root', verified: true })
+    res.json({ token, expiresInMs, inactivityMs: INACTIVITY_MS, companyId, role: 'root', verified: true, accessLevel: 'edit' })
     return
   }
 
@@ -87,9 +88,21 @@ authRouter.post('/exchange', async (req, res) => {
     // Igual que turnos/requireAuth: si falla la lectura de la base no se corta la operación.
   }
 
+  // Permisos por usuario (ADR 0007): solo se exige lo que el admin puso explícito para Trazabilidad.
+  // Falla abierta si la base no responde; KLOCK_ACCESS_ENFORCEMENT=false lo apaga.
+  const access = await getKlockProductAccess(claims.userId, 'trazabilidad')
+  if (access.enforced && !access.allowed) {
+    res.status(403).json({ code: 'MODULE_DENIED', message: 'No tienes acceso a Trazabilidad. Pide acceso al administrador de tu empresa.' })
+    return
+  }
+  const accessLevel = access.enforced ? access.level : 'edit'
+
   const name = await displayNameOf(claims.userId, fallbackName)
-  const { token, expiresInMs } = createSession({ companyId: claims.companyId, user: name, role: claims.role, verified: true })
-  res.json({ token, expiresInMs, inactivityMs: INACTIVITY_MS, companyId: claims.companyId, role: claims.role, verified: true })
+  const { token, expiresInMs } = createSession({
+    companyId: claims.companyId, user: name, role: claims.role, verified: true,
+    uid: claims.userId, ...(accessLevel === 'view' ? { lvl: 'view' as const } : {}),
+  })
+  res.json({ token, expiresInMs, inactivityMs: INACTIVITY_MS, companyId: claims.companyId, role: claims.role, verified: true, accessLevel })
 })
 
 /**

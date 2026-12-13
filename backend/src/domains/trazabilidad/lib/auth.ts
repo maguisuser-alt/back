@@ -41,6 +41,13 @@ export interface SessionIdentity {
    * cliente y quedan en false/undefined.
    */
   verified?: boolean
+  /**
+   * Id del usuario de Klock (turnos) de un canje verificado. Permite revocar o limitar por usuario
+   * (requireModuleAccess). Las sesiones anteriores al despliegue y las del flujo antiguo no lo traen.
+   */
+  uid?: string
+  /** 'view' si al canjear el usuario tenía solo lectura en Trazabilidad (informativo; la petición consulta el valor vigente). */
+  lvl?: 'view'
 }
 
 interface SessionRecord extends SessionIdentity {
@@ -94,6 +101,9 @@ interface TokenPayload {
   iat: number
   /** 1 = identidad verificada (canje de JWT de turnos). Viaja firmada para sobrevivir a reinicios. */
   v?: 1
+  /** Claims opcionales firmados (ver SessionIdentity). Los tokens viejos no los traen. */
+  uid?: string
+  lvl?: 'view'
 }
 
 function base64url(input: string): string {
@@ -114,6 +124,8 @@ export function createSession(identity: SessionIdentity): { token: string; sessi
     user: identity.user,
     role: identity.role,
     verified: identity.verified === true,
+    ...(identity.uid ? { uid: identity.uid } : {}),
+    ...(identity.lvl ? { lvl: identity.lvl } : {}),
     createdAt: now,
     lastActivity: now,
   }
@@ -126,6 +138,8 @@ export function createSession(identity: SessionIdentity): { token: string; sessi
     role: identity.role,
     iat: now,
     ...(identity.verified ? { v: 1 as const } : {}),
+    ...(identity.uid ? { uid: identity.uid } : {}),
+    ...(identity.lvl ? { lvl: identity.lvl } : {}),
   }
   const body = base64url(JSON.stringify(payload))
   const token = `${body}.${sign(body)}`
@@ -188,6 +202,8 @@ export function verifyToken(token: string | undefined): VerifyResult {
       user: payload.user,
       role: payload.role,
       verified: payload.v === 1,
+      ...(typeof payload.uid === 'string' && payload.uid ? { uid: payload.uid } : {}),
+      ...(payload.lvl === 'view' ? { lvl: 'view' as const } : {}),
       createdAt: typeof payload.iat === 'number' ? payload.iat : now,
       lastActivity: now,
     }

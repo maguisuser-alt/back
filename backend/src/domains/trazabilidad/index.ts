@@ -12,6 +12,7 @@ import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
 import { rejectMongoOperators } from '../../core/sanitize.js'
 import { requireToken } from './middleware/requireToken.js'
 import { enforceSessionTenant } from './middleware/tenant.js'
+import { requireModuleAccess } from './middleware/requireModuleAccess.js'
 import { emailStartupLine } from '../../core/email/index.js'
 import { requireAdmin } from './middleware/requireAdmin.js'
 import { connectToMongo } from './lib/mongodb.js'
@@ -54,7 +55,7 @@ trazabilidadRouter.use('/api/public', publicShareRouter)
 
 // ── Rutas PROTEGIDAS (token de sesión válido). enforceSessionTenant: en sesiones
 // verificadas (canje de JWT de turnos) la empresa sale de la sesión, no del body/query.
-const protectedRoute = [requireToken, enforceSessionTenant]
+const protectedRoute = [requireToken, enforceSessionTenant, requireModuleAccess('trazabilidad')]
 trazabilidadRouter.use('/api/operations', protectedRoute, operationsRouter)
 trazabilidadRouter.use('/api/photos', protectedRoute, photosRouter)
 trazabilidadRouter.use('/api/settings', protectedRoute, settingsRouter)
