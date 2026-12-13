@@ -21,6 +21,8 @@ import {
 } from '../lib/whatsapp-web.js'
 import { isGitHubConfigured } from '../lib/github-storage.js'
 import { createChatQueue } from '../lib/chat-queue.js'
+import { createSendFileHandler } from './send-file.js'
+import { createMongoSendAuditStore } from '../lib/send-file-store.js'
 import { shouldForwardToTurnos } from '../lib/turnos-link.js'
 import { routeLine, totalsLine, type SummaryOp } from '../lib/operation-summary.js'
 import { buildHeader, groupGeneralItems, productCaption, typeLabel, type Shortfall } from '../lib/wa-message.js'
@@ -336,7 +338,7 @@ async function uSendAudio(to: string, audioUrl: string, companyId?: string, mime
 
 async function uSendDocument(
   to: string,
-  docUrl: string,
+  docUrl: string | Buffer,
   opts: { fileName?: string; caption?: string; mimetype?: string } = {},
   companyId?: string,
   userId?: string,
@@ -344,7 +346,8 @@ async function uSendDocument(
   if (await isUnified(companyId)) {
     const r = await forwardToTurnos('/send-document', 'POST', {
       to,
-      documentUrl: docUrl,
+      // Un Buffer (archivo generado en el navegador) viaja en base64; una URL, como siempre.
+      ...(typeof docUrl === 'string' ? { documentUrl: docUrl } : { base64: docUrl.toString('base64') }),
       fileName: opts.fileName,
       caption: opts.caption,
       mimetype: opts.mimetype,
@@ -1176,6 +1179,35 @@ whatsappWebRouter.post('/send-document', async (req, res) => {
     res.status(502).json({ message: err instanceof Error ? err.message : 'No se pudo enviar el documento.' })
   }
 })
+
+/**
+ * POST /api/whatsapp-web/send-file
+ * Envía un archivo Excel/CSV/PDF generado en el navegador (base64). Ver routes/send-file.ts para el contrato.
+ */
+whatsappWebRouter.post('/send-file', createSendFileHandler({
+  store: createMongoSendAuditStore(() => getDb()),
+  loadSettings: async (companyId) => (await getDb().collection('company_settings').findOne({ companyId })) as Record<string, unknown> | null,
+  isConnected: async (companyId, userId) => {
+    try {
+      if (await isUnifiedMode(companyId)) {
+        const r = await forwardToTurnos('/status', 'GET', undefined, { companyId, userId })
+        return r.status < 400 && r.data?.status === 'open'
+      }
+      return (await getStatusShared(companyId, userId)).status === 'open'
+    } catch {
+      return false
+    }
+  },
+  // Misma cola por chat, deduplicación de doble clic y ruta unificada (turnos) que los demás envíos.
+  send: async ({ to, buffer, fileName, mimetype, caption, companyId, userId, digest }) => {
+    const { data, deduped } = await sendOnce(
+      `send-file|${companyId}|${to}|${userId ?? ''}|${digest}|${caption ?? ''}`,
+      () => uSendDocument(to, buffer, { fileName, caption, mimetype }, companyId, userId),
+      to,
+    )
+    return { id: data.id, deduped }
+  },
+}))
 
 /**
  * GET /api/whatsapp-web/groups

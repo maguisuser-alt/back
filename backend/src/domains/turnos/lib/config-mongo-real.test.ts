@@ -353,7 +353,9 @@ test('GET /root/companies agrega tracerState con UNA sola consulta $in a company
   assert.equal(c1.tracerState.effective.pasteImage, false)
   assert.equal(c1.tracerState.emailTo, 'bodega@empresa.co')
   assert.equal(c1.tracerState.operationTypesLimit, 5)
-  assert.equal(list.find((c) => c.id === 'c2').tracerState, undefined) // sin documento: el panel usa la copia
+  // sin documento: se informan los valores por defecto (el panel pinta lo mismo que aplica el backend)
+  const c2 = list.find((c) => c.id === 'c2').tracerState
+  assert.equal(c2.allowed.watermark, true); assert.equal(c2.allowed.sheetsEnabled, false); assert.equal(c2.effective.sheetsEnabled, false)
 })
 
 test('puente de Klock contra Mongo real: paridad con GET /trazabilidad/features, ocultar lo no permitido y preferencias', { skip }, async () => {
