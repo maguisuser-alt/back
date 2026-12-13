@@ -3,26 +3,76 @@ import { resolveAllowedModules, resolveCompanyIdForUser } from '../lib/access.js
 import { readDatabase } from '../lib/database.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { publicUser } from '../lib/user-admin.js'
+import { buildBrandingView, brandingEtag, etagMatches } from '../lib/branding.js'
+import type { Company, CompanyLogoDoc } from '../types.js'
+
+/** Lecturas puntuales (sin `readDatabase()`): una consulta por usuario y otra por empresa. */
+export type CompanyReadStore = {
+  getUserCompanyId(userId: string): Promise<string>
+  getCompany(companyId: string): Promise<Company | null>
+  getLogo(companyId: string): Promise<CompanyLogoDoc | null>
+}
+
+export const mongoCompanyReadStore: CompanyReadStore = {
+  async getUserCompanyId(userId) {
+    const { getUsersCollection } = await import('../lib/mongodb.js')
+    const u = (await (await getUsersCollection()).findOne({ id: userId } as never, { projection: { _id: 0, companyId: 1 } })) as { companyId?: string } | null
+    return u?.companyId ?? ''
+  },
+  async getCompany(companyId) {
+    const { getCompaniesCollection } = await import('../lib/mongodb.js')
+    return (await (await getCompaniesCollection()).findOne({ id: companyId } as never, { projection: { _id: 0 } })) as Company | null
+  },
+  async getLogo(companyId) {
+    const { getCompanyLogosCollection } = await import('../lib/mongodb.js')
+    return (await (await getCompanyLogosCollection()).findOne({ companyId } as never, { projection: { _id: 0 } })) as CompanyLogoDoc | null
+  },
+}
+
+/**
+ * Lecturas de la empresa propia (cualquier usuario autenticado):
+ *  GET /me           → la empresa (antes cargaba TODA la base en cada llamada)
+ *  GET /me/branding  → marca (color y logo) con ETag; 304 con If-None-Match
+ */
+export function createCompanyMeRouter(store: CompanyReadStore = mongoCompanyReadStore): Router {
+  const router = Router()
+
+  router.get('/me', async (request, response) => {
+    const companyId = await store.getUserCompanyId(request.authUser!.userId)
+    const company = companyId ? await store.getCompany(companyId) : null
+    if (!company) {
+      response.status(404).json({ message: 'Empresa no encontrada.' })
+      return
+    }
+    response.json(company)
+  })
+
+  router.get('/me/branding', async (request, response) => {
+    const companyId = await store.getUserCompanyId(request.authUser!.userId)
+    const company = companyId ? await store.getCompany(companyId) : null
+    if (!company) {
+      response.status(404).json({ code: 'COMPANY_NOT_FOUND', message: 'Empresa no encontrada.' })
+      return
+    }
+    const logo = company.branding?.logoVersion ? await store.getLogo(companyId) : null
+    const view = buildBrandingView(company, logo)
+    const etag = brandingEtag(view)
+    response.setHeader('ETag', etag)
+    response.setHeader('Cache-Control', 'private, no-cache')
+    if (etagMatches(request.headers['if-none-match'], etag)) {
+      response.status(304).end()
+      return
+    }
+    response.json(view)
+  })
+
+  return router
+}
 
 export const companiesRouter = Router()
 
 companiesRouter.use(requireAuth)
-
-companiesRouter.get('/me', async (request, response) => {
-  const db = await readDatabase()
-  const currentUser = db.users.find((item) => item.id === request.authUser!.userId)
-  const companyId = resolveCompanyIdForUser(db, currentUser)
-  const company = db.companies.find(
-    (item) => item.id === companyId,
-  )
-
-  if (!company) {
-    response.status(404).json({ message: 'Empresa no encontrada.' })
-    return
-  }
-
-  response.json(company)
-})
+companiesRouter.use(createCompanyMeRouter())
 
 companiesRouter.get('/summary', requireRole(['admin']), async (request, response) => {
   const db = await readDatabase()

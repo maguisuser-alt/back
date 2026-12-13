@@ -15,6 +15,7 @@ import {
 } from '../lib/database.js'
 import type { Company, CompanyType, DatabaseSchema, Position, User } from '../types.js'
 import { respondServerError } from '../../../core/errors.js'
+import { sessionBranding } from '../lib/branding.js'
 
 export const authRouter = Router()
 
@@ -238,7 +239,7 @@ authRouter.get('/session', requireAuth, async (request, response) => {
         ...(hasOverrides(user) ? { accessOverridden: true } : {}),
       },
       company: company
-        ? { id: company.id, nombre: company.nombre, tipo: company.tipo, activa: company.activa !== false, enabledModules: company.enabledModules ?? [] }
+        ? { id: company.id, nombre: company.nombre, tipo: company.tipo, activa: company.activa !== false, enabledModules: company.enabledModules ?? [], branding: sessionBranding(company.branding) }
         : null,
     }
     const version = createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 12)
