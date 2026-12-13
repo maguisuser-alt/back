@@ -32,7 +32,7 @@ export const defaultPermissionsByRole: Record<UserRole, { empresa: AccessModule[
   },
 }
 
-export type TurnStatus = 'pendiente' | 'asignado' | 'en_proceso' | 'finalizado' | 'confirmado' | 'rechazado' | 'no_aprobado'
+export type TurnStatus = 'pendiente' | 'asignado' | 'en_proceso' | 'finalizado' | 'confirmado' | 'rechazado' | 'no_aprobado' | 'no_asistio'
 export type InvitationStatus = 'pendiente' | 'completada' | 'cancelada'
 export type AttendanceAction = 'entrada' | 'salida'
 export type CompanyType = 'empresa' | 'academia'
@@ -498,6 +498,10 @@ export type AttendanceRecord = {
 export type TurnAttendance = {
   checkIn?: AttendanceRecord
   checkOut?: AttendanceRecord
+  /** Cuándo el sistema cerró el turno a la hora de fin (salida automática). */
+  autoClosedAt?: string
+  /** Hasta cuándo puede el trabajador marcar su salida real tras el cierre automático (en el punto). */
+  lateExitUntil?: string
 }
 
 export type CompanySettings = {
@@ -518,7 +522,7 @@ export type CompanySettings = {
   permitirTeletrabajo?: boolean        // Habilita fichaje remoto
   permitirPermutaTurnos?: boolean      // Permite cambio de turnos entre empleados
   recordatorioMinutosAntes?: number    // Minutos antes del inicio para avisar por WhatsApp (default 60)
-  autoCloseGraceMinutes?: number       // Minutos tras horaFin para autocerrar un turno sin salida (default 120)
+  autoCloseGraceMinutes?: number       // Minutos tras el cierre automático (a la hora de fin) en que aún se puede marcar la salida en el punto (default 120)
   nocturnoInicioHora?: number          // Hora local en que inicia el horario nocturno (default 19)
   nocturnoFinHora?: number             // Hora local en que termina el horario nocturno (default 6)
 
@@ -794,7 +798,12 @@ export type Turn = {
   locationId?: string
   locationNombre?: string
   confirmedDeadline?: string
-  confirmHoursLimit?: number          // Horas antes del turno para confirmar (default 4)
+  confirmHoursLimit?: number          // Horas antes del turno para confirmar (turnos viejos; default 4)
+  /** Minutos antes del inicio para confirmar (se define al registrar el turno). Con él, el plazo se exige. */
+  confirmMinutesBefore?: number
+  /** Cuándo el sistema marcó el turno como "no asistió" y por qué. */
+  noShowAt?: string
+  noShowReason?: 'sin_confirmar' | 'sin_entrada'
   rejectionReason?: string
   confirmedByUserId?: string          // Supervisor que confirmó
   confirmedByUserName?: string

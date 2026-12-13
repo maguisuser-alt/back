@@ -7,6 +7,7 @@ import type { Turn, TurnStatus, User } from '../types.js'
 import { cancelPendingRequestForTurn, purgeRequestTokens } from '../lib/turn-requests.js'
 import { applyTurnStatusChange, syncRequestAfterStatus } from '../lib/turn-status.js'
 import { mongoTurnRequestRepo } from '../lib/turn-requests-mongo.js'
+import { computeConfirmDeadline, parseConfirmMinutes } from '../lib/attendance-window.js'
 
 export const turnsRouter = Router()
 
@@ -23,6 +24,13 @@ function buildConfirmedDeadline(fecha: string, hora: string, hoursLimit = 4): st
   const turnStart = new Date(`${fecha}T${hora}:00`)
   const deadline = new Date(turnStart.getTime() - hoursLimit * 60 * 60 * 1000)
   return deadline.toISOString()
+}
+
+/** Recalcula el plazo: los turnos nuevos con la zona de la empresa; los viejos, como antes (informativo). */
+function recomputeDeadline(db: { companies: Array<{ id: string; settings?: { timezone?: string } }> }, turn: Turn): string | undefined {
+  if (!turn.confirmMinutesBefore) return buildConfirmedDeadline(turn.fecha, turn.hora, turn.confirmHoursLimit ?? 4)
+  const tz = db.companies.find((c) => c.id === turn.companyId)?.settings?.timezone || 'America/Bogota'
+  return computeConfirmDeadline(turn.fecha, turn.hora, tz, turn.confirmMinutesBefore, Date.now())
 }
 
 turnsRouter.use(requireAuth)
@@ -80,7 +88,7 @@ turnsRouter.get('/', async (request, response) => {
 })
 
 turnsRouter.post('/', async (request, response) => {
-  const { titulo, descripcion, fecha, hora, horaFin, assignedToUserId, locationId, confirmHoursLimit } = request.body ?? {}
+  const { titulo, descripcion, fecha, hora, horaFin, assignedToUserId, locationId, confirmHoursLimit, confirmMinutesBefore } = request.body ?? {}
 
   if (!titulo || !fecha || !hora || !assignedToUserId || !locationId) {
     response
@@ -89,11 +97,17 @@ turnsRouter.post('/', async (request, response) => {
     return
   }
 
-  const hoursLimit = Number(confirmHoursLimit) || 4
+  // Plazo para confirmar: minutos antes del inicio (se envía en la citación y se exige).
+  const confirmMinutes = parseConfirmMinutes({ confirmMinutesBefore, confirmHoursLimit })
+  if (confirmMinutes === null) {
+    response.status(400).json({ code: 'INVALID_CONFIRM_LIMIT', message: 'El plazo para confirmar debe estar entre 15 minutos y 24 horas antes del turno.' })
+    return
+  }
 
   const db = await readDatabase()
   const currentUser = db.users.find((item) => item.id === request.authUser!.userId)
   const companyId = resolveCompanyIdForUser(db, currentUser)
+  const timezone = db.companies.find((c) => c.id === companyId)?.settings?.timezone || 'America/Bogota'
   const assignedUser = db.users.find(
     (user) =>
       user.id === assignedToUserId &&
@@ -122,7 +136,7 @@ turnsRouter.post('/', async (request, response) => {
       t.assignedToUserId === assignedToUserId &&
       t.fecha === fecha &&
       t.companyId === companyId &&
-      t.estado !== 'finalizado',
+      t.estado !== 'finalizado' && t.estado !== 'no_asistio',
   )
 
   if (conflict) {
@@ -145,8 +159,9 @@ turnsRouter.post('/', async (request, response) => {
     assignedToUserName: assignedUser.nombreCompleto,
     locationId,
     locationNombre: location.nombre,
-    confirmedDeadline: buildConfirmedDeadline(String(fecha), String(hora), hoursLimit),
-    confirmHoursLimit: hoursLimit,
+    confirmedDeadline: computeConfirmDeadline(String(fecha), String(hora), timezone, confirmMinutes, Date.now()),
+    confirmMinutesBefore: confirmMinutes,
+    confirmHoursLimit: Math.max(1, Math.round(confirmMinutes / 60)),
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   })
@@ -196,10 +211,7 @@ turnsRouter.patch('/:turnId', async (request, response) => {
   if (descripcion !== undefined) turn.descripcion = descripcion
 
   // Recalcula deadline si cambió la fecha u hora
-  if (fecha || hora) {
-    const hoursLimit = turn.confirmHoursLimit ?? 4
-    turn.confirmedDeadline = buildConfirmedDeadline(turn.fecha, turn.hora, hoursLimit)
-  }
+  if (fecha || hora) turn.confirmedDeadline = recomputeDeadline(db, turn)
 
   turn.updatedAt = new Date().toISOString()
   // Si cambió el horario, el recordatorio de WhatsApp debe reenviarse con la hora nueva
@@ -290,6 +302,7 @@ turnsRouter.patch('/:turnId/status', async (request, response) => {
     'confirmado',
     'rechazado',
     'no_aprobado',
+    'no_asistio',
   ]
 
   if (!allowedStatus.includes(estado)) {
@@ -433,7 +446,7 @@ turnsRouter.get('/:turnId/available-workers', async (request, response) => {
   // Empleados con turno activo ese día
   const busyWorkerIds = new Set(
     db.turns
-      .filter((t) => t.companyId === companyId && t.fecha === turn.fecha && t.estado !== 'finalizado' && t.estado !== 'rechazado')
+      .filter((t) => t.companyId === companyId && t.fecha === turn.fecha && t.estado !== 'finalizado' && t.estado !== 'no_asistio' && t.estado !== 'rechazado')
       .map((t) => t.assignedToUserId)
       .filter(Boolean)
   )
@@ -476,7 +489,7 @@ turnsRouter.patch('/:turnId/reassign', async (request, response) => {
 
   // Verifica que el nuevo empleado no tenga turno ese día
   const conflict = db.turns.find(
-    (t) => t.assignedToUserId === newUserId && t.fecha === turn.fecha && t.estado !== 'finalizado' && t.estado !== 'rechazado' && t.id !== turnId
+    (t) => t.assignedToUserId === newUserId && t.fecha === turn.fecha && t.estado !== 'finalizado' && t.estado !== 'no_asistio' && t.estado !== 'rechazado' && t.id !== turnId
   )
   if (conflict) {
     response.status(409).json({ message: `${newWorker.nombreCompleto} ya tiene un turno asignado para ese día.` })
@@ -487,7 +500,7 @@ turnsRouter.patch('/:turnId/reassign', async (request, response) => {
   turn.assignedToUserId  = newWorker.id
   turn.assignedToUserName = newWorker.nombreCompleto
   turn.estado    = 'asignado'
-  turn.confirmedDeadline = buildConfirmedDeadline(turn.fecha, turn.hora, turn.confirmHoursLimit ?? 4)
+  turn.confirmedDeadline = recomputeDeadline(db, turn)
   turn.updatedAt = new Date().toISOString()
 
   await updateTurn(turn)

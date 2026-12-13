@@ -215,7 +215,7 @@ operationsRouter.patch('/turns/:turnId/reassign', async (request, response) => {
   const conflict = db.turns.find(
     (t) => t.assignedToUserId === newUserId && t.fecha === turn.fecha &&
       t.companyId === companyId && t.id !== turn.id &&
-      t.estado !== 'finalizado' && t.estado !== 'rechazado'
+      t.estado !== 'finalizado' && t.estado !== 'no_asistio' && t.estado !== 'rechazado'
   )
   if (conflict) {
     response.status(409).json({
@@ -289,7 +289,7 @@ operationsRouter.post('/turns/add-employee', async (request, response) => {
   // Verifica conflicto
   const conflict = db.turns.find(
     (t) => t.assignedToUserId === userId && t.fecha === fecha &&
-      t.companyId === companyId && t.estado !== 'finalizado' && t.estado !== 'rechazado'
+      t.companyId === companyId && t.estado !== 'finalizado' && t.estado !== 'no_asistio' && t.estado !== 'rechazado'
   )
   if (conflict) {
     response.status(409).json({ message: `${user.nombreCompleto} ya tiene turno el ${fecha}.` })

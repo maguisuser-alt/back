@@ -12,12 +12,15 @@ import { createFaceVerificationLog, readDatabase, readLocalUser, updateTurn, upd
 import { registerFace, verifyFace } from '../lib/face-recognition.js'
 import { zonedTimeToMs } from '../lib/geo.js'
 import { resolveExitTime } from '../lib/shift-time.js'
+import { hasTurnEnded, isLateExitOpen } from '../lib/attendance-window.js'
+import { registerTurnHours } from '../jobs/autoCloseShifts.js'
 import { getCompaniesCollection, getLocationsCollection, getTurnsCollection } from '../lib/mongodb.js'
 import { requireAuth } from '../middleware/auth.js'
 import type {
   AttendanceAction,
   AttendanceLocationCheck,
   AttendanceRecord,
+  Company,
   EnhancedFaceProfile,
   Location,
   StoredWebAuthnCredential,
@@ -492,6 +495,17 @@ attendanceRouter.post('/verify-authentication', async (request, response) => {
   // Salida permitida siempre que haya checkIn registrado (ya no requiere confirmación para salir)
   const pendingAction = user.biometric.pendingAttendanceAction
 
+  // Turno terminado: sin entrada; y la salida tras el cierre automático va por /attendance/mark.
+  const bioTz = db.companies.find((c) => c.id === companyId)?.settings?.timezone || 'America/Bogota'
+  if (pendingAction === 'entrada' && hasTurnEnded(turn, bioTz, Date.now())) {
+    response.status(409).json({ code: 'TURN_ENDED', message: 'Este turno ya terminó; ya no se puede marcar la entrada.' })
+    return
+  }
+  if (pendingAction === 'salida' && turn.attendance?.checkOut?.method === 'auto') {
+    response.status(409).json({ code: 'USE_MARK_EXIT', message: 'El turno se cerró a la hora de fin; marca la salida desde Mis turnos.' })
+    return
+  }
+
   if (!turn.locationId) {
     response.status(400).json({ message: 'El turno no tiene un punto operativo configurado.' })
     return
@@ -664,9 +678,33 @@ attendanceRouter.post('/mark', async (request, response) => {
 
   // Idempotencia para la cola sin conexión: si la salida ya quedó registrada (p. ej. se perdió
   // la respuesta del primer intento), se responde OK sin sobrescribir la hora original.
-  if (parsedAction === 'salida' && offlineQueued && turn.attendance?.checkOut) {
+  const autoClosed = turn.attendance?.checkOut?.method === 'auto'
+  if (parsedAction === 'salida' && offlineQueued && turn.attendance?.checkOut && !autoClosed) {
     response.json({ verified: true, action: parsedAction, turn, attendance: turn.attendance.checkOut })
     return
+  }
+
+  // ── El turno ya terminó: no se puede marcar entrada (queda "no asistió" a la hora de fin) ──
+  if (parsedAction === 'entrada' && hasTurnEnded(turn, tz, Date.now())) {
+    response.status(409).json({ code: 'TURN_ENDED', message: 'Este turno ya terminó; ya no se puede marcar la entrada.' })
+    return
+  }
+
+  // ── Salida después del cierre automático (a la hora de fin) ──
+  // Una salida guardada sin conexión DURANTE el turno se acepta como siempre. Cualquier otra
+  // solo mientras siga abierta la ventana y con el trabajador en el punto de operación.
+  let lateExit = false
+  if (parsedAction === 'salida' && autoClosed) {
+    const autoEndMs = Date.parse(turn.attendance!.checkOut!.markedAt)
+    const offlineDuringShift = Boolean(offlineQueued && clientMarkedAt
+      && Date.parse(resolveExitTime(clientMarkedAt, offlineQueued, turn.attendance?.checkIn?.markedAt)) <= autoEndMs)
+    if (!offlineDuringShift) {
+      if (!isLateExitOpen(turn, Date.now())) {
+        response.status(409).json({ code: 'LATE_EXIT_CLOSED', message: 'El turno se cerró a la hora de fin y ya pasó el tiempo para marcar la salida.' })
+        return
+      }
+      lateExit = true
+    }
   }
 
   // ── ENTRADA: solo permite 30 min antes de la hora de inicio ──
@@ -700,8 +738,8 @@ attendanceRouter.post('/mark', async (request, response) => {
     }
   }
 
-  // Valida radio SOLO en entrada
-  if (parsedAction === 'entrada') {
+  // Valida radio en la entrada y en la salida después del cierre automático
+  if (parsedAction === 'entrada' || lateExit) {
     if (!turn.locationId) {
       response.status(400).json({ message: 'El turno no tiene un punto operativo configurado.' })
       return
@@ -712,6 +750,7 @@ attendanceRouter.post('/mark', async (request, response) => {
     }
     if (!locationCheck.withinRange) {
       response.status(403).json({
+        code: 'OUT_OF_LOCATION',
         message: `Debes encontrarte dentro del radio permitido (${locationCheck.allowedRadiusMeters} m) del punto de trabajo. Distancia actual: ${locationCheck.distanceMeters} m.`,
         distanceMeters: locationCheck.distanceMeters,
         allowedRadiusMeters: locationCheck.allowedRadiusMeters,
@@ -776,6 +815,22 @@ attendanceRouter.post('/mark', async (request, response) => {
     ...turn.attendance,
     checkIn:  parsedAction === 'entrada' ? attendanceRecord : turn.attendance?.checkIn,
     checkOut: parsedAction === 'salida'  ? attendanceRecord : turn.attendance?.checkOut,
+  }
+  // La salida real reemplaza la automática: ya no hay ventana abierta y las horas se recalculan.
+  if (parsedAction === 'salida' && autoClosed) {
+    delete turn.attendance.lateExitUntil
+    turn.estado = (turn.confirmedAt || isSupervisorUser(user)) ? 'finalizado' : 'no_aprobado'
+    turn.updatedAt = new Date().toISOString()
+    await updateTurn(turn)
+    await (await getTurnsCollection()).updateOne({ id: turn.id } as any, { $unset: { 'attendance.lateExitUntil': '' } } as any)
+    try {
+      const company = (await companiesCol.findOne({ id: companyId } as any, { projection: { _id: 0 } })) as Company | null
+      await registerTurnHours(turn, company ?? undefined, user, { replace: true })
+    } catch (error) {
+      console.warn('[attendance] No se pudieron recalcular las horas tras la salida tardía:', error instanceof Error ? error.message : 'error')
+    }
+    response.json({ verified: true, action: parsedAction, turn, attendance: attendanceRecord, lateExit })
+    return
   }
   // Supervisores: la entrada queda directamente como 'confirmado' + auto-aprobado
   if (parsedAction === 'entrada') {

@@ -96,6 +96,7 @@ export function buildTurnTemplateVars(turn: Turn, ctx: RequestContext, respuesta
     mapa,
     link: respuestaUrl ?? '',
     respuesta: respuestaUrl ?? '',
+    limite: turn.request?.expiresAt ? formatDeadline(turn.request.expiresAt, ctx.company.timezone) : '',
   }
 }
 

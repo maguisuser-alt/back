@@ -30,6 +30,8 @@ export type TemplateVars = {
   link?: string
   /** Enlace público para responder la solicitud de turno ({respuesta}). */
   respuesta?: string
+  /** Hora límite para confirmar la solicitud de turno ({limite}). */
+  limite?: string
 }
 
 type MessageConfig = {
@@ -113,6 +115,8 @@ export type SendTemplateExtra = {
   buttons?: Array<{ id: string; text: string }>
   /** Si la plantilla no trae {respuesta} y hay enlace, se añade al final "Responde aquí: {respuesta}". */
   ensureRespuesta?: boolean
+  /** Si la plantilla no trae {limite} y hay hora límite, se añade "Confirma antes de: {limite}". */
+  ensureLimite?: boolean
   /** Texto del respaldo numerado cuando los botones nativos fallan. */
   fallbackFooter?: string
 }
@@ -134,6 +138,7 @@ export async function sendTemplate(
   // Si el usuario envió un mensaje editado desde el modal, se usa ese;
   // si no, la plantilla de la empresa (o la de por defecto).
   let template = (overrideTemplate && overrideTemplate.trim()) ? overrideTemplate : cfg.template
+  if (extra?.ensureLimite && vars.limite && !template.includes('{limite}')) template += '\n\n⏳ Confirma antes de: *{limite}*'
   if (extra?.ensureRespuesta && vars.respuesta && !template.includes('{respuesta}') && !template.includes('{link}')) template += '\n\nResponde aquí: {respuesta}'
   const baseText = interpolate(template, vars)
 

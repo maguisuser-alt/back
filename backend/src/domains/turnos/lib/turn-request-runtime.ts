@@ -68,11 +68,11 @@ export const notifyDeps: NotifyDeps = {
   appPublicUrl: process.env.APP_PUBLIC_URL,
   async sendWhatsApp(a) {
     const vars = buildTurnTemplateVars(a.turn, a.context, a.respuestaUrl)
-    const reminderText = '⏰ Recordatorio: aún no respondes tu turno del {fecha} ({hora}) en {ubicacion}.\n\nResponde con los botones o aquí: {respuesta}'
+    const reminderText = '⏰ Recordatorio: aún no respondes tu turno del {fecha} ({hora}) en {ubicacion}.\n\n⏳ Confirma antes de: *{limite}*\n\nResponde con los botones o aquí: {respuesta}'
     const r = await sendTemplate(
       a.companyId, 'turno_confirmacion', a.phone, vars,
       a.reminder ? reminderText : a.request.message, a.senderUserId,
-      { buttons: REQUEST_BUTTONS(a.request.id), ensureRespuesta: true, fallbackFooter: 'Responde 1 para aceptar, 2 si no puedes o 3 si necesitas ayuda.' },
+      { buttons: REQUEST_BUTTONS(a.request.id), ensureRespuesta: true, ensureLimite: true, fallbackFooter: 'Responde 1 para aceptar, 2 si no puedes o 3 si necesitas ayuda.' },
     )
     return { sent: r.sent, id: r.id, reason: r.reason }
   },
