@@ -19,6 +19,9 @@
 import { generateWAMessageFromContent, proto, type WAMessage } from '@whiskeysockets/baileys'
 import { WhatsAppSessionManager, toJid as toJidShared, type StartOptions } from '../../../whatsapp/session-manager.js'
 import { getDb } from './mongodb.js'
+import { isTurnRequestsEnabled } from '../../../core/config.js'
+import { handleTurnRequestInbound, resolveSenderPhone } from './turn-request-inbound.js'
+import { mongoTurnRequestRepo } from './turn-requests-mongo.js'
 
 const MESSAGES_COLLECTION = 'whatsapp_turnos_messages'
 
@@ -51,17 +54,45 @@ const manager = new WhatsAppSessionManager({
       ?? m.message?.buttonsResponseMessage?.selectedDisplayText
       ?? null
 
-    await db.collection(MESSAGES_COLLECTION).insertOne({
+    // Mensaje citado (para emparejar la respuesta con la solicitud de turno) y teléfono del remitente.
+    const msgContent = m.message as Record<string, any> | null | undefined
+    const quotedId: string | null = ['extendedTextMessage', 'interactiveResponseMessage', 'templateButtonReplyMessage', 'buttonsResponseMessage', 'listResponseMessage']
+      .map((k) => msgContent?.[k]?.contextInfo?.stanzaId as string | undefined)
+      .find((v) => typeof v === 'string' && v) ?? null
+    const remoteJidAlt = (m.key as { remoteJidAlt?: string }).remoteJidAlt
+    const senderPhone = resolveSenderPhone(m.key.remoteJid, remoteJidAlt)
+    const selectedRowId = m.message?.listResponseMessage?.singleSelectReply?.selectedRowId ?? btnId ?? legacyBtnId ?? null
+    const body = m.message?.conversation ?? m.message?.extendedTextMessage?.text ?? btnText ?? legacyBtnText ?? null
+
+    const inserted = await db.collection(MESSAGES_COLLECTION).insertOne({
       direction: 'inbound',
       companyId,
       from: m.key.remoteJid ?? null,
       pushName: m.pushName ?? null,
-      body: m.message?.conversation ?? m.message?.extendedTextMessage?.text ?? btnText ?? legacyBtnText ?? null,
-      selectedRowId: m.message?.listResponseMessage?.singleSelectReply?.selectedRowId ?? btnId ?? legacyBtnId ?? null,
+      body,
+      selectedRowId,
       selectedRowTitle: m.message?.listResponseMessage?.title ?? btnText ?? legacyBtnText ?? null,
       messageId: m.key.id ?? null,
+      quotedId,
+      senderPhone,
       createdAt: new Date().toISOString(),
     })
+
+    // Respuesta a una solicitud de turno: nunca lanza ni impide guardar el mensaje.
+    if (!isTurnRequestsEnabled() || (!selectedRowId && !body)) return
+    try {
+      const match = await handleTurnRequestInbound({
+        repo: mongoTurnRequestRepo,
+        nowMs: Date.now(),
+        async reply({ companyId: cid, sentByUserId, phone, text }) {
+          const { whatsappSender } = await import('./turn-request-runtime.js')
+          const sender = whatsappSender(cid, sentByUserId)
+          if (sender === null) return
+          await sendText(phone, text, cid, sender)
+        },
+      }, { companyId, remoteJid: m.key.remoteJid, remoteJidAlt, selectedRowId, body, quotedId })
+      if (match) await db.collection(MESSAGES_COLLECTION).updateOne({ _id: inserted.insertedId }, { $set: { turnRequestMatch: match } })
+    } catch { /* el mensaje ya quedó guardado */ }
   },
 })
 

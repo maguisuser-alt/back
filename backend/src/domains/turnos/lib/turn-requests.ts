@@ -366,6 +366,8 @@ export type ApplyResponseInput = {
   nowMs: number
   /** false cuando el llamador (PATCH /status) ya aplicó estado/novedad al turno. */
   applyTurnEffects: boolean
+  /** Nota del evento (≤ 200), p. ej. "remitente no verificado". */
+  note?: string
 }
 
 export type ApplyResponseResult =
@@ -426,7 +428,7 @@ export async function applyResponse(repo: TurnRequestRepo, input: ApplyResponseI
     // Al volver a responder se limpian los campos de una respuesta anterior que no se reescriben.
     const unset = ['request.onBehalf', 'request.late', 'request.reason', 'request.respondedByUserId'].filter((k) => !(k in set))
 
-    const patch: RequestPatch = { set, unset, pushEvent: makeEvent(target === 'aceptada' ? 'aceptada' : 'rechazada', nowIso, { via: input.via, byUserId: input.byUserId, note: late ? 'respuesta tardía' : input.onBehalf ? 'en nombre del trabajador' : undefined }) }
+    const patch: RequestPatch = { set, unset, pushEvent: makeEvent(target === 'aceptada' ? 'aceptada' : 'rechazada', nowIso, { via: input.via, byUserId: input.byUserId, note: input.note ?? (late ? 'respuesta tardía' : input.onBehalf ? 'en nombre del trabajador' : undefined) }) }
 
     if (input.applyTurnEffects) {
       filter.estadoIn = [turn.estado]
