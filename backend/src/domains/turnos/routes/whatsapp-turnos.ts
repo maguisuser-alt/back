@@ -20,7 +20,7 @@ import { Router, type Request } from 'express'
 import {
   startWhatsAppTurnos, getStatus, getQrDataUrl, requestPairingCode, sendText, sendListMessage,
   sendButtonsMessage, sendImage, sendAlbum, sendDocument, sendAudio,
-  listGroups, clearSession, toJid,
+  listGroups, clearSession, toJid, isWhatsAppTurnosEnabled,
 } from '../lib/whatsapp-turnos.js'
 import { sendTemplate, interpolate, type SendableTemplate, type TemplateKey, type TemplateVars } from '../lib/whatsapp-templates.js'
 import { DEFAULT_CONFIG } from './whatsapp-config.js'
@@ -31,7 +31,12 @@ import { isInternalCall } from '../middleware/whatsapp-access.js'
 import { isTurnRequestsEnabled } from '../../../core/config.js'
 import { countWhatsAppPending } from '../lib/turn-request-notify.js'
 import { mongoTurnRequestRepo } from '../lib/turn-requests-mongo.js'
-import { runWhatsAppDispatch } from '../lib/turn-request-runtime.js'
+import { runWhatsAppDispatch, loadActor } from '../lib/turn-request-runtime.js'
+import { buildTurnTemplateVars } from '../lib/turn-request-notify.js'
+import { buildPublicUrl } from '../lib/turn-request-token.js'
+import { canManageTurnRequests } from '../lib/turn-requests.js'
+import { whatsappSender } from '../lib/turn-request-runtime.js'
+import { isWhatsAppRelay } from '../../../whatsapp/relay.js'
 
 /**
  * ¿La llamada puede operar sobre un turno de `turnCompanyId`? Las llamadas internas y el root pueden con
@@ -66,6 +71,24 @@ function buildTurnVars(turn: any, worker: any, location: any): TemplateVars {
 
 export const whatsappTurnosRouter = Router()
 
+/**
+ * ¿Puede leer la plantilla del mensaje de un turno? Llamadas internas y root; admin y supervisor; quien gestiona
+ * turnos (canManageTurnRequests: cargo de supervisión o edición en turnos); y quien ya tenía el módulo
+ * whatsapp-turnos. Un operativo sin nada de eso no (antes cualquier sesión de la empresa lo leía).
+ */
+export async function canReadTurnTemplate(req: Request): Promise<boolean> {
+  if (isInternalCall(req)) return true
+  const user = req.authUser
+  if (!user) return false
+  if (user.role === 'root' || user.role === 'admin' || user.role === 'supervisor') return true
+  try {
+    const actor = await loadActor(user.userId, user.companyId)
+    if (!actor) return false
+    const lvl = actor.levels?.['whatsapp-turnos']
+    return canManageTurnRequests(actor, actor.levels) || Boolean(lvl && lvl !== 'none')
+  } catch { return false }
+}
+
 const VALID_TEMPLATES: TemplateKey[] = ['turno_confirmacion', 'turno_recordatorio', 'clase_recordatorio']
 
 /**
@@ -96,7 +119,42 @@ whatsappTurnosRouter.post('/turn-requests/dispatch', async (req, res) => {
   }
 })
 
+/**
+ * Estado del WhatsApp "a nivel empresa" para el envío de solicitudes de turno.
+ * Responde con la MISMA lógica del despachador (whatsappSender): sesión del usuario que envía si está abierta;
+ * si no, la de la empresa; si ninguna, no saldría. En el servidor de respaldo (relay) toda la ruta se reenvía
+ * al principal, que es quien despacha, así que la respuesta ya es la del principal.
+ * Solo admin/supervisor (y root/llamadas internas). Sin datos sensibles: no devuelve números.
+ */
+export function companyWhatsAppStatus(companyId: string, userId: string | undefined, env: { requestsEnabled: boolean; whatsappEnabled: boolean }) {
+  const sender = env.whatsappEnabled ? whatsappSender(companyId, userId ?? '') : null
+  const via = sender === null ? null : sender === undefined ? 'company' : 'user'
+  const base = env.whatsappEnabled ? getStatus(companyId, undefined) : null
+  return {
+    scope: 'company' as const,
+    canSend: env.requestsEnabled && env.whatsappEnabled && sender !== null,
+    via,
+    userSession: env.whatsappEnabled && userId ? getStatus(companyId, userId).status : 'disconnected',
+    companySession: base ? base.status : 'disconnected',
+    whatsappEnabled: env.whatsappEnabled,
+    requestsEnabled: env.requestsEnabled,
+    relay: isWhatsAppRelay(),
+  }
+}
+
 whatsappTurnosRouter.get('/status', (req, res) => {
+  if (req.query.scope === 'company') {
+    const user = req.authUser
+    const internal = isInternalCall(req)
+    if (!internal && (!user || !['admin', 'supervisor', 'root'].includes(user.role))) {
+      res.status(403).json({ code: 'FORBIDDEN', message: 'Solo administradores y supervisores pueden consultar este estado.' })
+      return
+    }
+    const companyId = user && user.role !== 'root' ? user.companyId : ((req.query.companyId as string) || user?.companyId)
+    if (!companyId) { res.status(400).json({ code: 'INVALID_QUERY', message: 'companyId es requerido.' }); return }
+    res.json(companyWhatsAppStatus(companyId, user?.userId, { requestsEnabled: isTurnRequestsEnabled(), whatsappEnabled: isWhatsAppTurnosEnabled() }))
+    return
+  }
   const companyId = (req.query.companyId as string) || undefined
   res.json(getStatus(companyId, reqUserId(req)))
 })
@@ -304,6 +362,10 @@ whatsappTurnosRouter.get('/turn-template', async (req, res) => {
     const db = await readDatabase()
     const turn = db.turns.find((t) => t.id === turnId)
     if (!turn || !canUseTurnOf(req, turn.companyId)) { res.status(404).json({ message: 'Turno no encontrado.' }); return }
+    if (!(await canReadTurnTemplate(req))) {
+      res.status(403).json({ code: 'FORBIDDEN', message: 'No tienes permisos para ver la plantilla del mensaje.' })
+      return
+    }
     const worker = turn.assignedToUserId ? db.users.find((u) => u.id === turn.assignedToUserId) : undefined
     const location = turn.locationId ? db.locations.find((l) => l.id === turn.locationId) : undefined
 
@@ -320,7 +382,14 @@ whatsappTurnosRouter.get('/turn-template', async (req, res) => {
       custom = sanitizeCustom(doc?.custom).filter((t) => t.enabled && t.template.trim())
     } catch { /* usa default */ }
 
-    const vars = buildTurnVars(turn, worker, location)
+    // Enlace de ejemplo para la vista previa (el real se genera al enviar).
+    const ejemplo = buildPublicUrl('enlace-de-ejemplo') ?? 'https://app.example/turno/enlace-de-ejemplo'
+    // for=request: las MISMAS variables que usa el envío de solicitudes (link = respuesta = enlace de ejemplo).
+    // Sin el parámetro se conserva lo de siempre (send-turn-confirmation) y solo se añade `respuesta`.
+    const forRequest = req.query.for === 'request'
+    const vars: Record<string, string | undefined> = forRequest
+      ? buildTurnTemplateVars(turn as never, { worker, location, sender: null, company: { id: turn.companyId, nombre: '' } } as never, ejemplo)
+      : { ...buildTurnVars(turn, worker, location), respuesta: ejemplo }
     res.json({
       template,
       vars,
@@ -330,9 +399,9 @@ whatsappTurnosRouter.get('/turn-template', async (req, res) => {
         { id: 'turno_confirmacion', name: 'Confirmación de asistencia', template, options },
         ...custom.map((t) => ({ id: `custom:${t.id}`, name: t.name, template: t.template, options: t.options })),
       ],
-      preview: interpolate(template, vars),
+      preview: interpolate(template, vars as TemplateVars),
       telefono: worker?.telefono ?? '',
-      placeholders: ['nombre', 'cargo', 'fecha', 'hora', 'ubicacion', 'mapa', 'link'],
+      placeholders: ['nombre', 'cargo', 'fecha', 'hora', 'ubicacion', 'mapa', 'link', 'respuesta'],
     })
   } catch (err) {
     res.status(502).json({ message: err instanceof Error ? err.message : 'No se pudo cargar la plantilla.' })
