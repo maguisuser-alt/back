@@ -8,6 +8,7 @@
 import type { Turn, TurnNovedad, TurnStatus } from '../types.js'
 import { applyResponse, canChangeTurnStatus, type StatusAuthDecision } from './turn-requests.js'
 import type { TurnRequestRepo } from './turn-requests-repo.js'
+import { confirmDeadlineMs } from './attendance-window.js'
 
 export type StatusChangeParams = {
   turn: Turn
@@ -22,6 +23,7 @@ export type StatusChangeParams = {
 
 export type StatusChangeResult =
   | { ok: false; status: 403; code: 'NOT_ASSIGNEE' | 'FORBIDDEN_STATUS'; message: string }
+  | { ok: false; status: 409; code: 'CONFIRM_WINDOW_CLOSED' | 'TURN_ENDED'; message: string; deadline?: string }
   | { ok: true; decision: Extract<StatusAuthDecision, { ok: true }>; previousEstado: TurnStatus }
 
 export function applyTurnStatusChange(p: StatusChangeParams): StatusChangeResult {
@@ -30,6 +32,21 @@ export function applyTurnStatusChange(p: StatusChangeParams): StatusChangeResult
   if (!decision.ok) return decision
   const previousEstado = turn.estado
   const nowMs = p.nowMs ?? Date.now()
+
+  // El trabajador responde por su cuenta: no después de "no asistió" ni confirmando fuera de plazo.
+  // (El supervisor sí puede registrar la respuesta en su nombre.)
+  if (decision.mode === 'assignee' && !p.isManager) {
+    if (turn.estado === 'no_asistio') {
+      return { ok: false, status: 409, code: 'TURN_ENDED', message: 'Este turno ya terminó y quedó como "no asistió". Habla con tu supervisor.' }
+    }
+    const deadline = confirmDeadlineMs(turn)
+    if (estado === 'confirmado' && turn.estado !== 'confirmado' && deadline !== null && nowMs > deadline) {
+      return {
+        ok: false, status: 409, code: 'CONFIRM_WINDOW_CLOSED', deadline: new Date(deadline).toISOString(),
+        message: 'El plazo para confirmar este turno ya venció. Habla con tu supervisor.',
+      }
+    }
+  }
   const nowIso = new Date(nowMs).toISOString()
 
   turn.estado = estado

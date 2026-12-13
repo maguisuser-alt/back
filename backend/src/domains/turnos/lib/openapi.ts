@@ -208,7 +208,7 @@ export const openApiDocument = {
         properties: {
           estado: {
             type: 'string',
-            enum: ['pendiente', 'asignado', 'en_proceso', 'finalizado'],
+            enum: ['pendiente', 'asignado', 'en_proceso', 'finalizado', 'confirmado', 'rechazado', 'no_aprobado', 'no_asistio'],
             example: 'en_proceso',
           },
         },

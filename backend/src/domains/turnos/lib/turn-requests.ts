@@ -158,6 +158,8 @@ export function computeExpiry(params: {
   hora: string
   timezone?: string
   confirmHoursLimit?: number
+  /** Minutos antes del inicio (turnos nuevos); manda sobre confirmHoursLimit. */
+  confirmMinutesBefore?: number
   nowMs: number
   requestedExpiresAt?: string
 }): ExpiryResult {
@@ -169,8 +171,10 @@ export function computeExpiry(params: {
   if (params.requestedExpiresAt) {
     expiresMs = Math.min(Date.parse(params.requestedExpiresAt), startMs)
   } else {
-    const hours = params.confirmHoursLimit && params.confirmHoursLimit > 0 ? params.confirmHoursLimit : DEFAULT_CONFIRM_HOURS
-    expiresMs = startMs - hours * 3_600_000
+    const minutes = params.confirmMinutesBefore && params.confirmMinutesBefore > 0
+      ? params.confirmMinutesBefore
+      : (params.confirmHoursLimit && params.confirmHoursLimit > 0 ? params.confirmHoursLimit : DEFAULT_CONFIRM_HOURS) * 60
+    expiresMs = startMs - minutes * 60_000
     if (expiresMs < nowMs + MIN_EXPIRY_LEAD_MS) expiresMs = startMs
   }
   const window = expiresMs - nowMs
@@ -269,7 +273,7 @@ export async function createTurnRequest(
     if (!['pendiente', 'asignado', 'confirmado'].includes(turn.estado) && !rejectedResend) return fail(turnId, 'INVALID_STATE')
 
     const expiry = computeExpiry({
-      fecha: turn.fecha, hora: turn.hora, timezone: ctx.timezone, confirmHoursLimit: turn.confirmHoursLimit,
+      fecha: turn.fecha, hora: turn.hora, timezone: ctx.timezone, confirmHoursLimit: turn.confirmHoursLimit, confirmMinutesBefore: turn.confirmMinutesBefore,
       nowMs: ctx.nowMs, requestedExpiresAt: input.requestedExpiresAt,
     })
     if (!expiry.ok) return fail(turnId, expiry.code === 'TURN_TOO_SOON' ? 'TURN_TOO_SOON' : 'INVALID_STATE')
@@ -435,7 +439,7 @@ export async function applyResponse(repo: TurnRequestRepo, input: ApplyResponseI
       const hasCheckIn = Boolean(turn.attendance?.checkIn)
       if (input.decision === 'aceptar') {
         if ((turn.estado === 'pendiente' || turn.estado === 'asignado') && !hasCheckIn) { set.estado = 'confirmado'; filter.noCheckIn = true }
-      } else if (!hasCheckIn && turn.estado !== 'finalizado' && turn.estado !== 'en_proceso') {
+      } else if (!hasCheckIn && turn.estado !== 'finalizado' && turn.estado !== 'en_proceso' && turn.estado !== 'no_asistio') {
         filter.noCheckIn = true
         set.estado = 'rechazado'
         set.rejectionReason = reason ?? 'Sin motivo indicado.'

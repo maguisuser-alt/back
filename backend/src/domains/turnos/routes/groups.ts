@@ -150,7 +150,7 @@ groupsRouter.post('/:groupId/generate-turns', async (request, response) => {
 
     // Verifica conflicto
     const conflict = db.turns.find(
-      (t) => t.assignedToUserId === userId && t.fecha === fecha && t.companyId === companyId && t.estado !== 'finalizado' && t.estado !== 'rechazado'
+      (t) => t.assignedToUserId === userId && t.fecha === fecha && t.companyId === companyId && t.estado !== 'finalizado' && t.estado !== 'no_asistio' && t.estado !== 'rechazado'
     )
     if (conflict) { errors.push(`${user.nombreCompleto} (conflicto)`); continue }
 

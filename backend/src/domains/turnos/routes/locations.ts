@@ -194,7 +194,7 @@ locationsRouter.delete('/:id', requireRole(['admin']), async (request, response)
 
   // Prevent deletion if location is used by active turns
   const hasTurns = db.turns.some(
-    (turn) => turn.locationId === id && turn.estado !== 'finalizado',
+    (turn) => turn.locationId === id && turn.estado !== 'finalizado' && turn.estado !== 'no_asistio',
   )
 
   if (hasTurns) {
