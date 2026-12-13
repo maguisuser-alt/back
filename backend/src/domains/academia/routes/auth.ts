@@ -1,6 +1,7 @@
 import { respondServerError } from '../../../core/errors.js'
 import { Router } from 'express'
 import { signToken } from '../lib/auth.js'
+import { HORARIOS_DENIED, horariosAccessFor } from '../lib/klock-link-access.js'
 import { verifyToken as verifyTurnosToken } from '../../turnos/lib/auth.js'
 import { getDefaultModulesByType, getDefaultSettings, resolveAllowedModules, resolvePermissionLevels } from '../lib/access.js'
 import {
@@ -57,6 +58,13 @@ authRouter.post('/embed', async (request, response) => {
       return
     }
 
+    // Permisos por usuario (ADR 0007): el admin pudo quitar o limitar Horarios a esta persona.
+    const access = await horariosAccessFor(turnosUser.id)
+    if (access.denied) {
+      response.status(403).json(HORARIOS_DENIED)
+      return
+    }
+
     const company = await ensureCompanyForTurnos(turnosCompanyId, turnosCompany?.nombre)
     const user = await upsertStaffUser(company, turnosUser)
     if (!user.activa) {
@@ -79,6 +87,7 @@ authRouter.post('/embed', async (request, response) => {
       },
       company: { id: company.id, nombre: company.nombre, externalId: turnosCompanyId },
       embedRole: user.role,
+      accessLevel: access.level,
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Error desconocido'
@@ -245,6 +254,13 @@ authRouter.post('/login', async (request, response) => {
     }
     byDocument.reset(numeroDocumento)
 
+    // Solo tras un PIN válido (no revela nada a quien no lo tiene). Usuarios sin vínculo: sin cambios.
+    const access = await horariosAccessFor(user.externalUserId)
+    if (access.denied) {
+      response.status(403).json(HORARIOS_DENIED)
+      return
+    }
+
     const token = signToken({ userId: user.id, companyId: user.companyId, role: user.role })
 
     response.json({
@@ -260,6 +276,7 @@ authRouter.post('/login', async (request, response) => {
         allowedModules: resolveAllowedModules(db, user),
         permissionLevels: resolvePermissionLevels(db, user),
       },
+      accessLevel: access.level,
     })
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Error desconocido'

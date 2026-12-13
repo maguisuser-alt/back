@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express'
 import { verifyToken } from '../lib/auth.js'
 import { isInstitutionActive } from '../lib/company-active-cache.js'
+import { HORARIOS_DENIED, HORARIOS_READ_ONLY, horariosAccessFor, resolveExternalUserId } from '../lib/klock-link-access.js'
 import type { UserRole } from '../types.js'
 
 // La declaración global `Express.Request.authUser` vive en un único lugar
@@ -48,6 +49,30 @@ async function checkCompanyActive(request: Request, response: Response, next: Ne
     }
   } catch {
     // Si falla la lectura, dejar pasar
+  }
+  await checkUserAccess(request, response, next)
+}
+
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
+/**
+ * Permisos por usuario de Klock (ADR 0007). Solo aplica a usuarios vinculados (externalUserId) y a
+ * rutas que pasan por requireAuth (no /api/auth ni /api/root). Falla abierta.
+ */
+async function checkUserAccess(request: Request, response: Response, next: NextFunction) {
+  try {
+    const externalUserId = await resolveExternalUserId(request.authUser!.userId)
+    const access = await horariosAccessFor(externalUserId)
+    if (access.denied) {
+      response.status(403).json(HORARIOS_DENIED)
+      return
+    }
+    if (access.level === 'view' && !SAFE_METHODS.has(request.method.toUpperCase())) {
+      response.status(403).json(HORARIOS_READ_ONLY)
+      return
+    }
+  } catch {
+    // Falla abierta
   }
   next()
 }
