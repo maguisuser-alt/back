@@ -722,7 +722,7 @@ export type TurnRequest = {
   }
   waTo?: string                 // dígitos normalizados del destino (normalizePhone)
   waMessageId?: string          // id del mensaje con botones (para el mensaje citado)
-  supervisorNotice?: { status: 'pendiente' | 'enviando' | 'enviado' | 'omitido'; sentAt?: string; claimedAt?: string }
+  supervisorNotice?: { status: 'pendiente' | 'enviando' | 'enviado' | 'omitido'; kind?: 'rechazada' | 'vencida' | 'ayuda'; attempts?: number; sentAt?: string; claimedAt?: string }
   events: TurnRequestEvent[]    // se recorta a los 30 más recientes
 }
 

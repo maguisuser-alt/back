@@ -419,7 +419,7 @@ export async function applyResponse(repo: TurnRequestRepo, input: ApplyResponseI
     if (late) set['request.late'] = true
     if (input.decision === 'rechazar' && reason) set['request.reason'] = reason.slice(0, 500)
     // Aviso al supervisor que envió la solicitud: solo si rechazó el trabajador (no si lo registró el propio supervisor).
-    if (target === 'rechazada' && !input.onBehalf && input.via !== 'supervisor') set['request.supervisorNotice'] = { status: 'pendiente' }
+    if (target === 'rechazada' && !input.onBehalf && input.via !== 'supervisor') set['request.supervisorNotice'] = { status: 'pendiente', kind: 'rechazada' }
 
     // 'vencida' puede ser perezosa (en la base sigue 'enviada'): el filtro usa el estado REAL guardado.
     const filter: CasFilter = { requestId: input.requestId, requestStatusIn: [req.status] }
@@ -452,7 +452,8 @@ export async function applyResponse(repo: TurnRequestRepo, input: ApplyResponseI
 
     const updated = await repo.cas(filter, patch)
     if (updated) {
-      await repo.deleteTokensByRequest(input.requestId).catch(() => {})
+      // Los tokens NO se borran: así repetir la misma decisión da `deduped` y un enlace ya usado
+      // muestra "ya respondiste" en vez de "no existe". Los limpia el TTL de turnRequestTokens.
       return { ok: true, deduped: false, status: target, respondedAt: nowIso, turn: updated }
     }
     // Otro proceso cambió el turno/solicitud a la vez: se relee una vez.
@@ -532,11 +533,11 @@ export async function expireRequest(repo: TurnRequestRepo, turn: Turn, nowMs: nu
   const updated = await repo.cas(
     { turnId: turn.id, requestId: req.id, requestStatusIn: ['enviada'], expiredBefore: nowIso },
     {
-      set: { 'request.status': 'vencida', 'request.supervisorNotice': { status: 'pendiente' } },
+      set: { 'request.status': 'vencida', 'request.supervisorNotice': { status: 'pendiente', kind: 'vencida' } },
       pushEvent: makeEvent('vencida', nowIso),
     },
   )
-  if (updated) await repo.deleteTokensByRequest(req.id).catch(() => {})
+  // El token se conserva hasta su TTL (7 días): el enlace vencido responde 410 "venció", no 404.
   return Boolean(updated)
 }
 

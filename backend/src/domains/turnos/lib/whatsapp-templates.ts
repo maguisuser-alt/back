@@ -28,6 +28,8 @@ export type TemplateVars = {
   cargo?: string
   mapa?: string
   link?: string
+  /** Enlace público para responder la solicitud de turno ({respuesta}). */
+  respuesta?: string
 }
 
 type MessageConfig = {
@@ -105,6 +107,16 @@ export type SendTemplateResult = {
  * Si la plantilla define `options`, se envía como lista de opción múltiple
  * (para recibir la confirmación); si no, como texto plano.
  */
+/** Opciones extra (solicitudes de turno); quien no las pasa se comporta exactamente como antes. */
+export type SendTemplateExtra = {
+  /** Botones fijos que sustituyen a las opciones configuradas de la plantilla (máx. 3). */
+  buttons?: Array<{ id: string; text: string }>
+  /** Si la plantilla no trae {respuesta} y hay enlace, se añade al final "Responde aquí: {respuesta}". */
+  ensureRespuesta?: boolean
+  /** Texto del respaldo numerado cuando los botones nativos fallan. */
+  fallbackFooter?: string
+}
+
 export async function sendTemplate(
   companyId: string,
   tipo: SendableTemplate,
@@ -112,6 +124,7 @@ export async function sendTemplate(
   vars: TemplateVars,
   overrideTemplate?: string,
   userId?: string,
+  extra?: SendTemplateExtra,
 ): Promise<SendTemplateResult> {
   const cfg = await getMessageConfig(companyId, tipo)
 
@@ -120,8 +133,21 @@ export async function sendTemplate(
 
   // Si el usuario envió un mensaje editado desde el modal, se usa ese;
   // si no, la plantilla de la empresa (o la de por defecto).
-  const template = (overrideTemplate && overrideTemplate.trim()) ? overrideTemplate : cfg.template
+  let template = (overrideTemplate && overrideTemplate.trim()) ? overrideTemplate : cfg.template
+  if (extra?.ensureRespuesta && vars.respuesta && !template.includes('{respuesta}')) template += '\n\nResponde aquí: {respuesta}'
   const baseText = interpolate(template, vars)
+
+  if (extra?.buttons?.length) {
+    try {
+      const result = await sendButtonsMessage(to, baseText, extra.buttons, companyId, userId)
+      return { sent: true, id: result.id, text: baseText }
+    } catch {
+      // Respaldo: texto con instrucciones numeradas (el emparejador entiende "1", "2" y "3").
+      const text = `${baseText}\n\n${extra.fallbackFooter ?? 'Responde 1 para aceptar o 2 si no puedes.'}`
+      const result = await sendText(to, text, companyId, userId)
+      return { sent: true, id: result.id, text }
+    }
+  }
 
   if (cfg.options.length > 0) {
     // Hasta 3 opciones → botones de respuesta rápida NATIVOS (quick_reply),

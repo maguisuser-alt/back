@@ -9,7 +9,7 @@
 import type { Document } from 'mongodb'
 import type { Turn } from '../types.js'
 import { getDb, getTurnsCollection } from './mongodb.js'
-import { MAX_EVENTS, type BoardQuery, type CasFilter, type RequestPatch, type TokenDoc, type TurnRequestRepo } from './turn-requests-repo.js'
+import { MAX_EVENTS, type BoardQuery, type JobKind, type CasFilter, type RequestPatch, type TokenDoc, type TurnRequestRepo } from './turn-requests-repo.js'
 
 const TOKENS = 'turnRequestTokens'
 const NO_ID = { projection: { _id: 0 } } as const
@@ -25,6 +25,27 @@ export function buildMongoFilter(f: CasFilter): Document {
   if (f.estadoIn) q.estado = { $in: f.estadoIn }
   if (f.noCheckIn) q['attendance.checkIn'] = null
   if (f.expiredBefore !== undefined) q['request.expiresAt'] = { $lte: f.expiredBefore }
+  const and: Document[] = []
+  if (f.channelClaimable) {
+    const { name, nowIso, staleIso } = f.channelClaimable
+    const base = `request.channels.${name}`
+    and.push({ $or: [
+      { [`${base}.status`]: 'pendiente', [`${base}.nextAttemptAt`]: { $lte: nowIso } },
+      { [`${base}.status`]: 'enviando', [`${base}.claimedAt`]: { $lte: staleIso } },
+    ] })
+  }
+  if (f.channelStatusIs) q[`request.channels.${f.channelStatusIs.name}.status`] = f.channelStatusIs.status
+  if (f.noticeClaimable) {
+    and.push({ $or: [
+      { 'request.supervisorNotice.status': 'pendiente' },
+      { 'request.supervisorNotice.status': 'enviando', 'request.supervisorNotice.claimedAt': { $lte: f.noticeClaimable.staleIso } },
+    ] })
+  }
+  if (f.reminderDue) {
+    q['request.reminderAt'] = { $lte: f.reminderDue.nowIso }
+    q['request.reminderSentAt'] = { $exists: false }
+  }
+  if (and.length) q.$and = and
   return q
 }
 
@@ -101,6 +122,14 @@ export const mongoTurnRequestRepo: TurnRequestRepo = {
     const filter: Document = { companyId: q.companyId, fecha: { $gte: q.from, $lte: q.to }, $or: statusClauses }
     if (q.locationId) filter.locationId = q.locationId
     return (await (await getTurnsCollection()).find(filter as never).project({ _id: 0 }).sort({ fecha: 1, hora: 1 }).limit(q.limit).toArray()) as unknown as Turn[]
+  },
+  async findJobCandidates(kind: JobKind, nowIso, staleIso, limit) {
+    const filter: Document = kind === 'notice' ? {} : { 'request.status': 'enviada' }
+    Object.assign(filter, buildMongoFilter(
+      kind === 'whatsapp' || kind === 'correo' ? { channelClaimable: { name: kind, nowIso, staleIso } }
+        : kind === 'reminder' ? { reminderDue: { nowIso } } : { noticeClaimable: { staleIso } },
+    ))
+    return (await (await getTurnsCollection()).find(filter as never).project({ _id: 0 }).limit(limit).toArray()) as unknown as Turn[]
   },
   async findDue(nowIso, limit) {
     return (await (await getTurnsCollection()).find({ 'request.status': 'enviada', 'request.expiresAt': { $lte: nowIso } } as never)

@@ -89,6 +89,16 @@ curl -sS -X POST https://<servidor>.onrender.com/trazabilidad/api/admin/email/te
 
 Al arrancar se registra una línea `[email] proveedor=… remitente=…` (sin secretos). Prueba hacia Gmail y Outlook: con remitente de Gmail por Brevo pueden caer en spam; autenticar un dominio mejora la entrega sin cambiar código.
 
+## Solicitudes de turno y permisos por usuario
+
+Plan: `docs/arquitectura/2026-12-12-turnos-solicitudes-permisos.md` (ADR 0005, 0006 y 0007).
+
+- **Solicitud de turno** (`Turn.request`): `POST/GET /turnos/api/turn-requests`, `POST /turn-requests/:turnId/cancel` y el enlace público sin sesión `GET/POST /turnos/api/public/turn-requests/:token`. Se envía por WhatsApp (solo el servidor principal; el de respaldo lo "despierta") y por correo (ambos). Jobs cada 60 s: vencer, avisar al supervisor, despachar y recordar. El token del enlace se deriva con HMAC de `JWT_SECRET`; en Mongo solo se guarda su hash.
+- **Permisos por usuario** (`User.accessOverrides`): `GET/PUT /turnos/api/users/:id/access` (solo admin; auditoría en `accessAudit`). Tracer (`exchange` + `requireModuleAccess`) y Horarios (`embed`, `login` y `requireAuth`) solo exigen los overrides explícitos (`MODULE_DENIED`, `READ_ONLY`).
+- **Variables**: `TURN_REQUESTS_ENABLED` y `KLOCK_ACCESS_ENFORCEMENT` (interruptores, por defecto `true`) y `APP_PUBLIC_URL` (debe estar en los dos servidores). `GET /health` informa `apiLevel: 3`.
+- **Índices nuevos** (se crean solos al arrancar, `ensureTurnosIndexes`): en `turns`, parciales sobre `request.*` (`request.id`; `companyId+request.status+request.expiresAt`; `request.waTo+request.status`; `request.waMessageId`; `request.status+request.expiresAt`; `request.supervisorNotice.status`); `turnRequestTokens` (`tokenHash` único, `expiresAt` con TTL de 7 días, `requestId`); `accessAudit` (`companyId+targetUserId+at`).
+- **Despliegue**: backend en el principal y en el respaldo (mismos `JWT_SECRET` y `AUTH_TOKEN_SECRET`), comprobar `apiLevel: 3` en los dos; después Klock, Tracer y Horarios. Rollback: primero los interruptores.
+
 ## Autenticación (resumen)
 
 - **Turnos** emite un JWT HS256 de 8 h con `aud: "turnos"`. **Academia** emite el suyo con `aud: "academia"`. Durante la transición se aceptan tokens sin `aud`. Un token con el `aud` de otro dominio se rechaza.

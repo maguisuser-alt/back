@@ -50,7 +50,7 @@ test('el asignado rechaza con motivo: solicitud rechazada, novedad y aviso pendi
   assert.equal(r.turn.novedades?.length, 1)
   assert.equal(r.turn.novedades![0].descripcion, 'Estoy enfermo')
   assert.equal(r.turn.request!.status, 'rechazada')
-  assert.deepEqual(r.turn.request!.supervisorNotice, { status: 'pendiente' })
+  assert.deepEqual(r.turn.request!.supervisorNotice, { status: 'pendiente', kind: 'rechazada' })
 })
 
 test('un operativo sobre turno ajeno recibe NOT_ASSIGNEE y nada cambia', async () => {
