@@ -144,3 +144,18 @@ test('catálogo: un módulo controlado apagado en el panel no sale aunque sea de
   assert.ok(!baseModulesFor('empresa').includes('informes' as never))
   assert.ok(controlledModulesFor('empresa').every((m) => m !== 'academia'))
 })
+
+test('módulos base: cargo explícito los recibe aunque enabledModules no los incluya; cargo legacy igual que antes', () => {
+  const db = (explicit: boolean) => ({
+    companies: [{ id: 'c', tipo: 'empresa', enabledModules: ['trazabilidad', 'informes'] }],
+    positions: [{ id: 'p', companyId: 'c', nombre: 'x', permissions: ['configuracion', 'informes', 'facturacion'], ...(explicit ? { accessExplicit: true } : {}) }],
+    users: [],
+  }) as unknown as DatabaseSchema
+  const user = { id: 'u', companyId: 'c', role: 'operativo', positionId: 'p' } as unknown as User
+  const explicit = resolveAllowedModules(db(true), user)
+  assert.ok(explicit.includes('configuracion') && explicit.includes('informes'))
+  assert.ok(!explicit.includes('facturacion')) // controlado y apagado: sigue fuera
+  const legacy = resolveAllowedModules(db(false), user)
+  assert.ok(!legacy.includes('configuracion')) // igual que hoy
+  assert.ok(legacy.includes('informes') && legacy.includes('trazabilidad'))
+})

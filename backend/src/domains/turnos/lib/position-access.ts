@@ -2,8 +2,8 @@
  * Permisos por cargo (ADR 0014). Funciones PURAS: catálogo de módulos asignables,
  * validación del cuerpo de POST/PATCH de cargos y diff para la auditoría.
  */
-import { defaultPermissionsByRole, type AccessModule, type CompanyType, type PermissionLevel, type Position } from '../types.js'
-import { getDefaultModulesByType } from './access.js'
+import { type AccessModule, type CompanyType, type PermissionLevel, type Position } from '../types.js'
+import { getDefaultModulesByType, PANEL_CONTROLLED_MODULES, controlledModulesFor, baseModulesFor } from './access.js'
 import { diffChanges, type AuditChange } from './config-audit.js'
 
 export const POSITION_LEVELS: readonly PermissionLevel[] = ['view', 'edit', 'full']
@@ -59,25 +59,7 @@ export const MODULE_CATALOG: readonly CatalogEntry[] = [
   { module: 'eliminar-turnos', label: 'Eliminar turnos', description: 'Eliminar turnos asignados.', group: 'Turnos', defaultLevel: 'edit', types: E },
 ]
 
-/**
- * Módulos que el panel root controla con un interruptor por empresa (los demás son "base" y siempre están
- * disponibles). Debe coincidir con `assignableFeatures` del panel (Asignacion-register/src/lib/access.ts).
- */
-export const PANEL_CONTROLLED_MODULES: readonly AccessModule[] = [
-  'trazabilidad', 'academia', 'whatsapp-turnos', 'turnos-fijos', 'turnos-rotativos', 'horas-extras-recargos',
-  'geolocalizacion', 'biometria-facial', 'facturacion', 'informes',
-]
-
-/** Controlados por interruptor que aplican al tipo de empresa (`academia` solo en tipo academia). */
-export function controlledModulesFor(tipo: CompanyType): AccessModule[] {
-  return PANEL_CONTROLLED_MODULES.filter((m) => m !== 'academia' || tipo === 'academia')
-}
-
-/** Módulos base del tipo: los que recibe el admin por defecto y el panel no controla ("Incluido siempre"). */
-export function baseModulesFor(tipo: CompanyType): AccessModule[] {
-  const controlled = new Set<string>(PANEL_CONTROLLED_MODULES)
-  return defaultPermissionsByRole.admin[tipo].filter((m) => !controlled.has(m))
-}
+export { PANEL_CONTROLLED_MODULES, controlledModulesFor, baseModulesFor }
 
 /** Módulos habilitados de la empresa tal como los lee el cargo: `enabledModules` ?? valores por defecto del tipo. */
 export function effectiveEnabledModules(tipo: CompanyType, enabledModules: readonly AccessModule[] | undefined): AccessModule[] {

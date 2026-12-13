@@ -151,3 +151,18 @@ test('guard: sin sesión 401; error de lectura 503 sin exponer detalles', async 
     assert.ok(!JSON.stringify(await r.json()).includes('caída'))
   }, true)
 })
+
+test('dataWhatsapp: hija de sheetsEnabled, hereda y no depende de whatsappUnified/whatsappDocument', () => {
+  const cat = tracerFeatureCatalog(allowedWith({ sheetsEnabled: true, whatsappUnified: false }))
+  const e = cat.find((x) => x.key === 'dataWhatsapp')!
+  assert.equal(e.group, 'Documentos'); assert.equal(e.parent, 'sheetsEnabled'); assert.equal(e.label, 'Enviar documentos por WhatsApp')
+  assert.ok(!tracerFeatureCatalog(allowedWith({ sheetsEnabled: false })).some((x) => x.key === 'dataWhatsapp'))
+  const v = buildFeatureView({ allowedFeatures: { sheetsEnabled: true }, sheetsEnabled: true })
+  assert.equal(v.effective.dataWhatsapp, true)
+  assert.equal(buildFeatureView({ allowedFeatures: { sheetsEnabled: true, dataWhatsapp: false }, sheetsEnabled: true }).effective.dataWhatsapp, false)
+  assert.equal(buildFeatureView({ allowedFeatures: { sheetsEnabled: true }, sheetsEnabled: false }).effective.dataWhatsapp, false)
+  const a = allowedWith({ sheetsEnabled: true })
+  assert.equal(applyPositionFeatures({ ...a }, a, { sheetsEnabled: false, dataWhatsapp: true }).dataWhatsapp, false)
+  assert.equal(validateTracerFeatures({ dataWhatsapp: true }, allowedWith({ sheetsEnabled: false })).ok, false)
+  assert.equal(validateTracerFeatures({ dataWhatsapp: true }, a).ok, true)
+})

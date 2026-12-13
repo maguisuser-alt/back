@@ -105,9 +105,10 @@ test('PATCH root: devuelve tracerState al guardar; panel viejo (sin dataImport/d
   assert.equal(r.status, 200); assert.equal(j.tracerSynced, true)
   assert.equal(j.tracerState.allowed.sheetsEnabled, true)
   assert.equal(j.tracerState.allowed.dataImport, true); assert.equal(j.tracerState.effective.dataExport, true)
+  assert.equal(j.tracerState.allowed.dataWhatsapp, true); assert.equal(j.tracerState.effective.dataWhatsapp, true)
   // el panel viejo apaga Sheets: los dos hijos lo siguen (no quedaron congelados)
   const j2 = await json(await patchModules('c1', { ...OLD_PANEL, sheetsEnabled: false }))
-  assert.equal(j2.tracerState.allowed.dataImport, false); assert.equal(j2.tracerState.effective.dataExport, false)
+  assert.equal(j2.tracerState.allowed.dataWhatsapp, false); assert.equal(j2.tracerState.allowed.dataImport, false); assert.equal(j2.tracerState.effective.dataExport, false)
   const stored = await (await settingsCol()).findOne({ companyId: 'c1' })
   assert.ok(!('dataImport' in stored.allowedFeatures))
   // panel nuevo: valores propios
@@ -127,7 +128,7 @@ test('PATCH root sin ajustes de trazabilidad: no inventa tracerSynced', { skip }
 test('empresa existente (sheetsEnabled sin claves nuevas): settings/features muestra dataImport/dataExport heredados', { skip }, async () => {
   await (await settingsCol()).insertOne({ companyId: 'c1', allowedFeatures: { sheetsEnabled: true, whatsappUnified: true, whatsappDocument: true }, sheetsEnabled: true, whatsappUnified: true, whatsappDocument: true })
   const f = await json(await traz('/settings/features?companyId=c1', oper))
-  assert.equal(f.sheetsEnabled, true); assert.equal(f.dataImport, true); assert.equal(f.dataExport, true)
+  assert.equal(f.sheetsEnabled, true); assert.equal(f.dataImport, true); assert.equal(f.dataExport, true); assert.equal(f.dataWhatsapp, true)
   assert.equal(f.watermark, true) // default-on intacto
 })
 

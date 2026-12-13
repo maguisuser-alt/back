@@ -17,7 +17,7 @@ export const FEATURE_KEYS = [
   // Marca de agua en fotos.
   'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation',
   // Documentos (hijas de sheetsEnabled): subir a la base de datos y descargar/enviar documentos.
-  'dataImport', 'dataExport',
+  'dataImport', 'dataExport', 'dataWhatsapp',
 ] as const
 export type FeatureKey = typeof FEATURE_KEYS[number]
 
@@ -45,14 +45,14 @@ export const DEFAULT_ON_KEYS: readonly FeatureKey[] = [
 export const FEATURE_PARENT: Readonly<Partial<Record<FeatureKey, FeatureKey>>> = {
   watermarkDate: 'watermark', watermarkTime: 'watermark', watermarkLocation: 'watermark',
   whatsappAudio: 'whatsappUnified', whatsappCatalog: 'whatsappUnified', whatsappDocument: 'whatsappUnified',
-  dataImport: 'sheetsEnabled', dataExport: 'sheetsEnabled',
+  dataImport: 'sheetsEnabled', dataExport: 'sheetsEnabled', dataWhatsapp: 'sheetsEnabled',
 }
 
 /**
  * Claves que toman el valor de su padre mientras no tengan valor propio (sin migración: las empresas existentes
  * conservan lo que tenían con sheetsEnabled).
  */
-export const INHERITING_KEYS: readonly FeatureKey[] = ['dataImport', 'dataExport']
+export const INHERITING_KEYS: readonly FeatureKey[] = ['dataImport', 'dataExport', 'dataWhatsapp']
 
 /** Apaga los hijos cuyo padre está apagado (en cascada, de arriba hacia abajo). No muta la entrada. */
 export function cascadeParents(values: Record<FeatureKey, boolean>): Record<FeatureKey, boolean> {

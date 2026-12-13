@@ -6,7 +6,7 @@
  *   (whatsappDestinations / whatsappTo) o, solo admin/root, un número (7-15 dígitos) o grupo (…@g.us) bien formado.
  * Respuesta 200: { ok: true, messageId, to (enmascarado), fileName, size, deduped? }  (con `async:true` en el
  *   body responde 202 { jobId, state } y el resultado se consulta en GET /jobs/:id, como los demás /send*).
- * Errores: 400 INVALID_BODY | NO_DESTINATION, 403 FEATURE_DISABLED | DESTINATION_NOT_ALLOWED, 409 WHATSAPP_DISCONNECTED,
+ * Errores: 400 INVALID_BODY | NO_DESTINATION, 403 FEATURE_DISABLED (dataExport | dataWhatsapp) | DESTINATION_NOT_ALLOWED, 409 WHATSAPP_DISCONNECTED,
  *   413 FILE_TOO_LARGE, 415 UNSUPPORTED_FILE, 429 RATE_LIMITED (+ Retry-After), 502 WHATSAPP_SEND_FAILED.
  */
 import type { Request, RequestHandler, Response } from 'express'
@@ -33,7 +33,7 @@ export type SendFileDeps = {
 }
 
 const FEATURE_MESSAGES: Partial<Record<FeatureKey, string>> = {
-  whatsappDocument: 'Tu cargo no tiene permiso para enviar documentos por WhatsApp.',
+  dataWhatsapp: 'Tu cargo no tiene permiso para enviar documentos por WhatsApp.',
   dataExport: 'Tu cargo no tiene permiso para descargar ni enviar documentos y reportes.',
 }
 
@@ -59,7 +59,7 @@ export function createSendFileHandler(deps: SendFileDeps): RequestHandler {
 
     try {
       if (!isRoot) {
-        for (const feature of ['whatsappDocument', 'dataExport'] as const) {
+        for (const feature of ['dataExport', 'dataWhatsapp'] as const) {
           if (!(await featureEnabled(req, companyId, feature))) {
             res.status(403).json(featureDisabledBody(feature, FEATURE_MESSAGES[feature]!)); return
           }

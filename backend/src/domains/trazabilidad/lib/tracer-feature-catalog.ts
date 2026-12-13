@@ -40,7 +40,8 @@ const META: Record<AdminTracerKey, Omit<TracerFeatureCatalogEntry, 'key' | 'defa
   whatsappDocument: { label: 'WhatsApp: documento', description: 'Documentos por WhatsApp.', group: 'WhatsApp', parent: 'whatsappUnified' },
   sheetsEnabled: { label: 'Base de datos (DATA)', description: 'Tablas de datos de la empresa y Google Sheets.', group: 'Integraciones' },
   dataImport: { label: 'Subir documentos a la base de datos', description: 'Importar archivos (Excel, CSV, PDF) a las tablas de DATA.', group: 'Documentos', parent: 'sheetsEnabled' },
-  dataExport: { label: 'Descargar documentos y reportes', description: 'Exportar tablas y reportes (Excel, CSV, PDF) y enviarlos por WhatsApp.', group: 'Documentos', parent: 'sheetsEnabled' },
+  dataWhatsapp: { label: 'Enviar documentos por WhatsApp', description: 'Enviar Excel, CSV o PDF a WhatsApp desde las tablas y reportes.', group: 'Documentos', parent: 'sheetsEnabled' },
+  dataExport: { label: 'Descargar documentos y reportes', description: 'Exportar tablas y reportes (Excel, CSV, PDF).', group: 'Documentos', parent: 'sheetsEnabled' },
 }
 
 /** Catálogo de las funciones que el root permitió (claves no permitidas no aparecen). */
