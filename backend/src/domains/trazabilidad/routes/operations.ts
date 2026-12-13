@@ -1,4 +1,5 @@
 import { Router, type Request } from 'express'
+import { sessionPositionFeatures } from '../lib/user-features.js'
 import { getOperationsCollection, getProductsCatalogCollection, getMovementsCollection, getDb } from '../lib/mongodb.js'
 import { generateTrackingCode } from '../lib/tracking-code.js'
 import { uploadToDrive, deletePhotoStorage } from '../lib/drive-upload.js'
@@ -1507,7 +1508,9 @@ operationsRouter.patch('/:trackingCode/complete', async (req, res) => {
       const settings = operation.companyId
         ? await getDb().collection('company_settings').findOne({ companyId: operation.companyId })
         : null
-      if (settings?.sendEmail === true && settings?.emailTo) {
+      // ADR 0015: si el cargo de quien completa apaga sendEmail, no se envía el correo automático.
+      const cargoFeatures = await sessionPositionFeatures(req.session)
+      if (settings?.sendEmail === true && settings?.emailTo && cargoFeatures?.sendEmail !== false) {
         const opForEmail = {
           trackingCode: operation.trackingCode,
           operationType: operation.operationType,
@@ -2124,6 +2127,11 @@ operationsRouter.post('/:trackingCode/send-email', async (req, res) => {
     const op = await col.findOne({ trackingCode })
     if (!op || !sessionCanAccess(req, op.companyId)) { res.status(404).json({ message: 'Operación no encontrada.' }); return }
 
+    // ADR 0015: el cargo del usuario puede tener el envío por correo apagado.
+    if ((await sessionPositionFeatures(req.session))?.sendEmail === false) {
+      res.status(403).json({ message: 'Tu cargo no tiene habilitado el envío por correo.', code: 'FEATURE_DISABLED' })
+      return
+    }
     const companyId = op.companyId as string | undefined
     const settings = companyId ? await getDb().collection('company_settings').findOne({ companyId }) : null
     const configuredTo = String((settings?.emailTo as string | undefined) ?? '').trim()

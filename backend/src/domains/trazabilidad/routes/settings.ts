@@ -1,9 +1,10 @@
 import { Router } from 'express'
 import { getDb, getOperationsCollection, getMovementsCollection } from '../lib/mongodb.js'
 import { buildDbSettingsUpdate, sanitizeDbSettings } from '../lib/db-settings-update.js'
-import { DEFAULT_OPERATION_TYPES_LIMIT } from '../lib/features.js'
+import { DEFAULT_OPERATION_TYPES_LIMIT, TURNOS_API_URL } from '../lib/features.js'
 import { applyFeaturesUpdate } from '../lib/features-update.js'
 import { buildFeatureView } from '../lib/tracer-features-admin.js'
+import { effectiveForSession } from '../lib/user-features.js'
 import { isJwtRoot } from '../middleware/requireToken.js'
 
 // Las reglas de escritura de las funciones viven en lib/features-update.ts (ADR 0010); se reexporta para
@@ -450,7 +451,10 @@ settingsRouter.get('/features', async (req, res) => {
     // explícitamente (`doc[k] === false`). Lo calcula buildFeatureView, la misma función que usa el puente de
     // Klock (/turnos/api/settings/tracer-features), para que las dos vistas no puedan divergir.
     const view = buildFeatureView(doc)
-    const { allowed, effective, operationTypesLimit: opLimit } = view
+    const { allowed, operationTypesLimit: opLimit } = view
+    // Por cargo (ADR 0015): usuario no admin/root con uid y cargo con tracerFeatures → allowed && cargo[k].
+    // Sin uid, admin, root o cargo sin tracerFeatures: valor de la empresa, como siempre.
+    const { effective, perUser } = await effectiveForSession(req.session, view.effective, allowed)
     const eff = (k: keyof typeof effective) => effective[k]
     res.json({
       sheetsEnabled: eff('sheetsEnabled'),
@@ -473,12 +477,14 @@ settingsRouter.get('/features', async (req, res) => {
       watermarkTime: eff('watermarkTime'),
       watermarkLocation: eff('watermarkLocation'),
       operationTypesLimit: opLimit,
+      // true = los valores de arriba ya incluyen lo definido en el cargo del usuario.
+      perUser,
       // `allowed`: qué funciones concedió el root (para que el panel del cliente
       // oculte/bloquee las no permitidas, incluso para el admin principal).
       allowed,
       // Estado EFECTIVO del vínculo con turnos: solo activo si el root lo
       // permitió (whatsappUnified) Y existe TURNOS_API_URL (Req 7.4, 7.5).
-      integrations: { turnos: { linked: view.turnosLinked } },
+      integrations: { turnos: { linked: effective.whatsappUnified && Boolean(TURNOS_API_URL) } },
     })
   } catch (err) {
     console.error('[settings] Error al leer features:', err)

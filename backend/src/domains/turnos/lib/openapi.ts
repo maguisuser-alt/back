@@ -479,6 +479,17 @@ export const openApiDocument = {
         },
       },
     },
+    '/api/positions/tracer-features-catalog': {
+      get: {
+        tags: ['Positions'],
+        summary: 'Funciones de Tracer que el root permitió a la empresa (ADR 0015). Admin o crear-cargos.',
+        security: [{ bearerAuth: [] }],
+        responses: {
+          '200': { description: '{ available, features: [{ key, label, description, group, parent?, defaultValue }] }' },
+          '403': { description: '{ code: FORBIDDEN, message, details }' },
+        },
+      },
+    },
     '/api/positions': {
       get: {
         tags: ['Positions'],
