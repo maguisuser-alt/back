@@ -12,6 +12,8 @@ import type { Collection, Db, Document } from 'mongodb'
 import { getDb as coreDb, closeMongo as coreClose } from '../../../core/mongo.js'
 import type {
   AccessAuditDoc,
+  CompanyLogoDoc,
+  ConfigAuditDoc,
   AcademicCourse,
   AcademicEvent,
   AcademicGroup,
@@ -63,6 +65,8 @@ export const getHorasTurnoCollection = () => col<HorasTurnoRecord>('horasTurno')
 export const getFacturasCollection = () => col<Factura>('facturas')
 export const getGroupsCollection = () => col<OperationGroup>('groups')
 export const getAccessAuditCollection = () => col<AccessAuditDoc>('accessAudit')
+export const getConfigAuditCollection = () => col<ConfigAuditDoc>('configAudit')
+export const getCompanyLogosCollection = () => col<CompanyLogoDoc>('company_logos')
 
 /**
  * Índices PARCIALES de `turns` para la solicitud de turno: no ocupan espacio en los turnos sin solicitud
@@ -109,6 +113,10 @@ export async function ensureTurnosIndexes(): Promise<void> {
     db.collection('turnRequestTokens').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 7 * 24 * 3600 }),
     db.collection('turnRequestTokens').createIndex({ requestId: 1 }),
     db.collection('accessAudit').createIndex({ companyId: 1, targetUserId: 1, at: -1 }),
+    // Auditoría de configuración (ADR 0013): historial por empresa, lo más reciente primero.
+    db.collection('configAudit').createIndex({ companyId: 1, at: -1 }),
+    // Un logo por empresa (ADR 0009). Colección aparte: companies se lee completa en muchas rutas.
+    db.collection('company_logos').createIndex({ companyId: 1 }, { unique: true }),
   ])
 }
 

@@ -564,6 +564,41 @@ export type Company = {
   settings: CompanySettings
   activa: boolean
   createdAt: string
+  /** Marca de la empresa (ADR 0009). Ausente = marca Klock por defecto; los documentos viejos no la tienen. */
+  branding?: CompanyBranding
+}
+
+/** Marca por empresa. Se guarda un solo color; la paleta se deriva en el cliente. */
+export type CompanyBranding = {
+  primaryColor?: string        // '#RRGGBB' en mayúsculas; ausente = violeta Klock
+  logoVersion?: number         // >0 si hay logo en company_logos; ausente = sin logo
+  version: number              // 1, 2, … (concurrencia optimista)
+  updatedAt: string            // ISO
+  updatedByUserId: string
+}
+
+/** Logo de la empresa (colección `company_logos`, fuera de `companies` para no engordar readDatabase). */
+export type CompanyLogoDoc = {
+  companyId: string
+  mime: 'image/png' | 'image/jpeg'
+  data: string                 // base64, ≤ 96 KB decodificado
+  width: number
+  height: number
+  version: number
+  updatedAt: string
+  updatedByUserId: string
+}
+
+/** Auditoría de cambios de configuración (colección `configAudit`, ADR 0013). Sin IP ni user-agent. */
+export type ConfigAuditArea = 'settings' | 'branding' | 'logo' | 'tracer-features' | 'root-tracer'
+export type ConfigAuditDoc = {
+  id: string
+  companyId: string
+  area: ConfigAuditArea
+  actorUserId: string          // 'root' en cambios del panel root
+  actorName?: string
+  changes: Array<{ key: string; before: unknown; after: unknown }>  // solo las claves que cambiaron; emailTo se enmascara
+  at: string                   // ISO
 }
 
 export type PermissionLevel = 'none' | 'view' | 'edit' | 'full'
