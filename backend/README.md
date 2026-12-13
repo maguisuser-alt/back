@@ -95,9 +95,22 @@ Plan: `docs/arquitectura/2026-12-12-turnos-solicitudes-permisos.md` (ADR 0005, 0
 
 - **Solicitud de turno** (`Turn.request`): `POST/GET /turnos/api/turn-requests`, `POST /turn-requests/:turnId/cancel` y el enlace público sin sesión `GET/POST /turnos/api/public/turn-requests/:token`. Se envía por WhatsApp (solo el servidor principal; el de respaldo lo "despierta") y por correo (ambos). Jobs cada 60 s: vencer, avisar al supervisor, despachar y recordar. El token del enlace se deriva con HMAC de `JWT_SECRET`; en Mongo solo se guarda su hash.
 - **Permisos por usuario** (`User.accessOverrides`): `GET/PUT /turnos/api/users/:id/access` (solo admin; auditoría en `accessAudit`). Tracer (`exchange` + `requireModuleAccess`) y Horarios (`embed`, `login` y `requireAuth`) solo exigen los overrides explícitos (`MODULE_DENIED`, `READ_ONLY`).
-- **Variables**: `TURN_REQUESTS_ENABLED` y `KLOCK_ACCESS_ENFORCEMENT` (interruptores, por defecto `true`) y `APP_PUBLIC_URL` (debe estar en los dos servidores). `GET /health` informa `apiLevel: 3`.
+- **Variables**: `TURN_REQUESTS_ENABLED` y `KLOCK_ACCESS_ENFORCEMENT` (interruptores, por defecto `true`) y `APP_PUBLIC_URL` (debe estar en los dos servidores). `GET /health` informa `apiLevel: 4`.
 - **Índices nuevos** (se crean solos al arrancar, `ensureTurnosIndexes`): en `turns`, parciales sobre `request.*` (`request.id`; `companyId+request.status+request.expiresAt`; `request.waTo+request.status`; `request.waMessageId`; `request.status+request.expiresAt`; `request.supervisorNotice.status`); `turnRequestTokens` (`tokenHash` único, `expiresAt` con TTL de 7 días, `requestId`); `accessAudit` (`companyId+targetUserId+at`).
 - **Despliegue**: backend en el principal y en el respaldo (mismos `JWT_SECRET` y `AUTH_TOKEN_SECRET`), comprobar `apiLevel: 3` en los dos; después Klock, Tracer y Horarios. Rollback: primero los interruptores.
+
+## Configuración de empresa, marca y trazabilidad desde Klock (API_LEVEL 4)
+
+Plan: `docs/arquitectura/2026-12-13-configuracion-empresa-marca.md` (ADR 0008 a 0013). Sin variables de entorno nuevas.
+
+- **`PATCH /turnos/api/settings`** (solo admin): lista blanca `SETTINGS_SPEC` (`lib/company-settings.ts`), validación por tipo y módulo, escritura puntual `settings.<clave>`; `enabledModules` solo lo cambia el root (403 `ROOT_ONLY_FIELD`). `GET /settings` agrega `lastChange`.
+- **Marca**: `GET /turnos/api/companies/me/branding` (cualquier rol, ETag), `PUT /settings/branding` (versión optimista, 409 `VERSION_CONFLICT`), `PUT|DELETE /settings/branding/logo` (PNG/JPG ≤ 96 KB, colección `company_logos`). `GET /auth/session` incluye `company.branding` (sin logo).
+- **Trazabilidad**: `GET|PUT /turnos/api/settings/tracer-features` (puente en el mismo proceso, solo lo que el root permitió). El panel root acepta `locationsEnabled` y `watermark*`, solo propaga `emailTo` si cambió y devuelve `tracerState` (`GET /root/companies` y `PATCH /root/companies/:id/modules`). `company_settings` guarda `adminPrefs` por clave: no hay script de migración, los documentos viejos se comportan como antes y `adminPrefs` se llena solo.
+- **Auditoría**: `configAudit` (sin IP; `emailTo` enmascarado) y `GET /settings/audit`.
+- **R6**: `PUT /trazabilidad/api/settings/features` responde 403 `ADMIN_REQUIRED` a sesiones de Tracer canjeadas desde Klock (con `uid`) cuyo rol no es admin. Las sesiones sin `uid` (anteriores o del flujo antiguo) no cambian.
+- **Índices nuevos** (se crean solos en `ensureTurnosIndexes`): `configAudit` (`companyId+at` descendente) y `company_logos` (`companyId` único). Sin TTL en esta tanda.
+- **Despliegue**: backend en el principal y en el respaldo, comprobar `apiLevel: 4` en los dos; después Klock (con `MIN_API_LEVEL` en 3), luego Tracer y Horarios. Rollback: los campos `branding`, `adminPrefs` y las colecciones nuevas se ignoran.
+- **Pruebas contra Mongo real**: `MONGODB_TEST_URI=mongodb://localhost:27017 npm test` (`lib/config-mongo-real.test.ts`); crea y elimina sus propias bases.
 
 ## Autenticación (resumen)
 
