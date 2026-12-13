@@ -135,14 +135,16 @@ export function validatePositionAccess(
 /** Cambios de permisos de un cargo para configAudit (solo claves que cambiaron). */
 export function positionAuditChanges(
   before: Partial<Position> | null,
-  after: Pick<Position, 'id' | 'nombre' | 'permissions' | 'permissionLevels' | 'accessExplicit'>,
+  after: Pick<Position, 'id' | 'nombre' | 'permissions' | 'permissionLevels' | 'accessExplicit'> & { tracerFeatures?: Record<string, boolean> | null },
 ): AuditChange[] {
   const tag = `${after.id} (${after.nombre})`
   const sortedPerms = (p?: readonly string[]) => [...(p ?? [])].sort()
-  const pick = (p: Partial<Position> | null) => ({
+  const pick = (p: (Omit<Partial<Position>, "tracerFeatures"> & { tracerFeatures?: Record<string, boolean> | null }) | null) => ({
     permissions: p ? sortedPerms(p.permissions) : null,
     permissionLevels: p?.permissionLevels ?? null,
     accessExplicit: p ? Boolean(p.accessExplicit) : null,
+    // Una entrada por función de Tracer (ADR 0015): tracerFeatures.<clave>.
+    ...Object.fromEntries(Object.entries(p?.tracerFeatures ?? {}).map(([k, v]) => [`tracerFeatures.${k}`, v])),
   })
   return diffChanges(pick(before), pick(after)).map((c) => ({ ...c, key: `${tag}.${c.key}` }))
 }

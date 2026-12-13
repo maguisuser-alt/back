@@ -13,7 +13,11 @@ import { productAccess, type PositionAccessSlice, type ProductAccess } from './a
 
 export const KLOCK_ACCESS_TTL_MS = 15_000
 
-type UserSlice = Pick<User, 'role' | 'accessOverrides'> & { positionAccess?: PositionAccessSlice }
+type UserSlice = Pick<User, 'role' | 'accessOverrides'> & {
+  positionAccess?: PositionAccessSlice
+  /** Funciones de Tracer del cargo (ADR 0015); solo si el cargo tiene el módulo trazabilidad. */
+  tracerFeatures?: Record<string, boolean>
+}
 export type KlockUserLoader = (userId: string) => Promise<UserSlice | null>
 
 /** Lector por defecto: una consulta puntual con proyección (no carga la base). */
@@ -30,10 +34,13 @@ const defaultLoader: KlockUserLoader = async (userId) => {
     const { getPositionsCollection } = await import('./mongodb.js')
     const pos = (await (await getPositionsCollection()).findOne(
       { id: positionId, companyId } as never,
-      { projection: { _id: 0, accessExplicit: 1, permissions: 1, permissionLevels: 1 } },
-    )) as (PositionAccessSlice & { accessExplicit?: boolean }) | null
+      { projection: { _id: 0, accessExplicit: 1, permissions: 1, permissionLevels: 1, tracerFeatures: 1 } },
+    )) as (PositionAccessSlice & { accessExplicit?: boolean; tracerFeatures?: Record<string, boolean> | null }) | null
     if (pos?.accessExplicit === true) {
       slice.positionAccess = { permissions: pos.permissions ?? [], permissionLevels: pos.permissionLevels ?? {} }
+    }
+    if (pos?.tracerFeatures && typeof pos.tracerFeatures === 'object' && (pos.permissions ?? []).includes('trazabilidad' as never)) {
+      slice.tracerFeatures = pos.tracerFeatures
     }
   }
   return slice
@@ -48,22 +55,40 @@ export function isKlockAccessEnforced(env: NodeJS.ProcessEnv = process.env): boo
   return (env.KLOCK_ACCESS_ENFORCEMENT ?? 'true').trim().toLowerCase() !== 'false'
 }
 
-export async function getKlockProductAccess(userId: string, module: 'trazabilidad' | 'academia'): Promise<ProductAccess> {
-  if (!isKlockAccessEnforced() || !userId) return { enforced: false }
+async function cachedUser(userId: string): Promise<UserSlice | null | undefined> {
   const now = Date.now()
   let hit = cache.get(userId)
   if (!hit || now - hit.at >= KLOCK_ACCESS_TTL_MS) {
     try {
       hit = { user: await loader(userId), at: now }
     } catch {
-      return { enforced: false } // falla abierta
+      return undefined // falla abierta
     }
     if (cache.size >= MAX_CACHE) cache.delete(cache.keys().next().value as string)
     cache.set(userId, hit)
   }
+  return hit.user
+}
+
+export async function getKlockProductAccess(userId: string, module: 'trazabilidad' | 'academia'): Promise<ProductAccess> {
+  if (!isKlockAccessEnforced() || !userId) return { enforced: false }
+  const user = await cachedUser(userId)
+  if (user === undefined) return { enforced: false }
   // Usuario inexistente: lo bloquean ya requireAuth / isUserActive; aquí no se exige nada.
-  if (!hit.user) return { enforced: false }
-  return productAccess(hit.user, module)
+  if (!user) return { enforced: false }
+  return productAccess(user, module)
+}
+
+/**
+ * Funciones de Tracer definidas en el cargo del usuario (ADR 0015), o null si no hay que aplicar nada:
+ * kill switch apagado, sin uid, usuario admin/root o inexistente, cargo sin `tracerFeatures`, o falla de lectura.
+ * Comparte la caché de 15 s con getKlockProductAccess.
+ */
+export async function getKlockTracerFeatures(userId: string): Promise<Record<string, boolean> | null> {
+  if (!isKlockAccessEnforced() || !userId) return null
+  const user = await cachedUser(userId)
+  if (!user || user.role === 'admin' || (user.role as string) === 'root') return null
+  return user.tracerFeatures ?? null
 }
 
 export function invalidateKlockAccess(userId: string): void {

@@ -3,6 +3,7 @@
  *
  *  GET   /positions                   lista los cargos de la empresa
  *  GET   /positions/modules-catalog   módulos asignables a un cargo (admin o crear-cargos) — ADR 0014
+ *  GET   /positions/tracer-features-catalog  funciones de Tracer que el root permitió (ADR 0015)
  *  POST  /positions                   crea un cargo (admin)
  *  PATCH /positions/:positionId       edita un cargo (admin)
  *
@@ -16,6 +17,8 @@ import { createPosition, updatePosition } from '../lib/database.js'
 import { assignableCatalog, positionAuditChanges, validatePositionAccess } from '../lib/position-access.js'
 import { insertConfigAudit, recordConfigAudit } from '../lib/config-audit.js'
 import { invalidateAllKlockAccess } from '../lib/klock-access.js'
+import { readAllowed, type FeatureKey } from '../../trazabilidad/lib/features.js'
+import { tracerFeatureCatalog, validateTracerFeatures } from '../../trazabilidad/lib/tracer-feature-catalog.js'
 
 export type PositionsStore = {
   /** Usuario autenticado (empresa, cargo y nombre). */
@@ -26,6 +29,8 @@ export type PositionsStore = {
   create(position: Omit<Position, 'id'>): Promise<Position>
   update(position: Position): Promise<Position>
   insertAudit(doc: ConfigAuditDoc): Promise<void>
+  /** Funciones de Tracer permitidas por el root (company_settings.allowedFeatures). Opcional: sin él, valores por defecto. */
+  getTracerAllowed?(companyId: string): Promise<Record<FeatureKey, boolean>>
 }
 
 export const mongoPositionsStore: PositionsStore = {
@@ -48,6 +53,10 @@ export const mongoPositionsStore: PositionsStore = {
   create: createPosition,
   update: updatePosition,
   insertAudit: insertConfigAudit,
+  async getTracerAllowed(companyId) {
+    const { mongoFeaturesStore } = await import('../../trazabilidad/lib/features-update.js')
+    return readAllowed(await mongoFeaturesStore.find(companyId))
+  },
 }
 
 const err = (response: Response, status: number, code: string, message: string, details: Record<string, unknown> = {}) =>
@@ -95,19 +104,38 @@ export function createPositionsRouter(store: PositionsStore = mongoPositionsStor
     } catch (e) { next(e) }
   }
 
+  /** Funciones de Tracer asignables al cargo: solo las que el root permitió y si la empresa tiene el módulo. */
+  async function tracerCatalog(ctx: Ctx) {
+    const hasModule = assignableCatalog(ctx.tipo, ctx.enabledModules).some((e) => e.module === 'trazabilidad')
+    if (!hasModule) return { available: false, features: [] }
+    const allowed = await allowedOf(ctx.companyId)
+    return { available: true, features: tracerFeatureCatalog(allowed) }
+  }
+  const allowedOf = async (companyId: string) => store.getTracerAllowed ? store.getTracerAllowed(companyId) : readAllowed(null)
+
+  router.get('/tracer-features-catalog', requireAdminOrCrearCargos, async (request, response, next) => {
+    try {
+      const ctx = await loadCtx(request)
+      if (!ctx) { err(response, 400, 'NO_COMPANY', 'No fue posible identificar la empresa del usuario autenticado.'); return }
+      response.setHeader('Cache-Control', 'no-store')
+      response.json(await tracerCatalog(ctx))
+    } catch (e) { next(e) }
+  })
+
   router.get('/modules-catalog', requireAdminOrCrearCargos, async (request, response, next) => {
     try {
       const ctx = await loadCtx(request)
       if (!ctx) { err(response, 400, 'NO_COMPANY', 'No fue posible identificar la empresa del usuario autenticado.'); return }
       const modules = assignableCatalog(ctx.tipo, ctx.enabledModules).map(({ types: _t, ...rest }) => rest)
       response.setHeader('Cache-Control', 'no-store')
-      response.json({ tipo: ctx.tipo, levels: ['view', 'edit', 'full'], modules })
+      const tracer = await tracerCatalog(ctx).catch(() => ({ available: false, features: [] }))
+      response.json({ tipo: ctx.tipo, levels: ['view', 'edit', 'full'], modules, tracerFeatures: tracer.features })
     } catch (e) { next(e) }
   })
 
   router.post('/', requireRole(['admin']), async (request, response, next) => {
     try {
-      const { nombre, descripcion, permissions, permissionLevels, valorHora, accessExplicit } = request.body ?? {}
+      const { nombre, descripcion, permissions, permissionLevels, valorHora, accessExplicit, tracerFeatures } = request.body ?? {}
       if (!nombre) { response.status(400).json({ message: 'El nombre del cargo es requerido.' }); return }
 
       const ctx = await loadCtx(request)
@@ -119,8 +147,20 @@ export function createPositionsRouter(store: PositionsStore = mongoPositionsStor
         err(response, 400, 'PERMISSIONS_REQUIRED', 'Selecciona al menos un módulo para el cargo.', { field: 'permissions' }); return
       }
 
+      let tracerMap: Record<string, boolean> | undefined
+      if (tracerFeatures !== undefined && tracerFeatures !== null) {
+        const tv = validateTracerFeatures(tracerFeatures, await allowedOf(ctx.companyId))
+        if (!tv.ok) { err(response, tv.status, tv.code, tv.message, tv.details); return }
+        tracerMap = tv.value ?? undefined
+      }
+
       const explicit = v.accessExplicit === true
       const now = new Date().toISOString()
+      const createPermissions = explicit
+        ? v.permissions!
+        : Array.isArray(permissions) ? permissions.filter((i): i is AccessModule => typeof i === 'string') : ['dashboard', 'turnos-fijos']
+      // Sin el módulo trazabilidad las funciones de Tracer no tienen sentido: se ignoran.
+      if (tracerMap && !createPermissions.includes('trazabilidad')) tracerMap = undefined
       const position = await store.create({
         companyId: ctx.companyId,
         nombre,
@@ -133,10 +173,11 @@ export function createPositionsRouter(store: PositionsStore = mongoPositionsStor
         valorHora: typeof valorHora === 'number' ? valorHora : undefined,
         activa: true,
         createdAt: now,
+        ...(tracerMap && Object.keys(tracerMap).length ? { tracerFeatures: tracerMap } : {}),
         ...(explicit ? { accessExplicit: true, accessUpdatedAt: now, accessUpdatedBy: ctx.userId } : {}),
       })
       await audit(ctx, positionAuditChanges(null, position))
-      if (explicit) invalidateAllKlockAccess()
+      if (explicit || position.tracerFeatures) invalidateAllKlockAccess()
       response.status(201).json(position)
     } catch (e) { next(e) }
   })
@@ -148,7 +189,7 @@ export function createPositionsRouter(store: PositionsStore = mongoPositionsStor
       const position = await store.getPosition(ctx.companyId, String(request.params.positionId))
       if (!position) { response.status(404).json({ message: 'El cargo no existe para la compania autenticada.' }); return }
 
-      const { nombre, descripcion, permissions, permissionLevels, valorHora, accessExplicit } = request.body ?? {}
+      const { nombre, descripcion, permissions, permissionLevels, valorHora, accessExplicit, tracerFeatures } = request.body ?? {}
       const v = validatePositionAccess(
         { permissions, permissionLevels, accessExplicit },
         { tipo: ctx.tipo, enabledModules: ctx.enabledModules, currentExplicit: position.accessExplicit === true },
@@ -176,6 +217,15 @@ export function createPositionsRouter(store: PositionsStore = mongoPositionsStor
         valorHora: typeof valorHora === 'number' ? valorHora : position.valorHora,
       }
       if (typeof accessExplicit === 'boolean') next.accessExplicit = accessExplicit
+      // Funciones de Tracer (ADR 0015): undefined = sin cambios; null o {} = quitar; sin módulo trazabilidad se limpian.
+      if (tracerFeatures !== undefined) {
+        const tv = validateTracerFeatures(tracerFeatures, await allowedOf(ctx.companyId))
+        if (!tv.ok) { err(response, tv.status, tv.code, tv.message, tv.details); return }
+        if (tv.value && Object.keys(tv.value).length) next.tracerFeatures = tv.value as Record<string, boolean>
+        else delete next.tracerFeatures
+      }
+      if (next.tracerFeatures && !next.permissions.includes('trazabilidad')) delete next.tracerFeatures
+      const tracerChanged = JSON.stringify(position.tracerFeatures ?? null) !== JSON.stringify(next.tracerFeatures ?? null)
       const changes = positionAuditChanges(position, next)
       const accessChanged = changes.length > 0
       if (accessChanged) {
@@ -183,11 +233,10 @@ export function createPositionsRouter(store: PositionsStore = mongoPositionsStor
         next.accessUpdatedBy = ctx.userId
       }
 
-      const updated = await store.update(next)
-      if (accessChanged) {
-        await audit(ctx, changes)
-        invalidateAllKlockAccess()
-      }
+      // El cliente de Mongo guarda null cuando un campo es undefined: se deja explícito para que $set lo borre.
+      const updated = await store.update(next.tracerFeatures || !position.tracerFeatures ? next : { ...next, tracerFeatures: null as never })
+      if (accessChanged) await audit(ctx, changes)
+      if (accessChanged || tracerChanged) invalidateAllKlockAccess()
       response.json(updated)
     } catch (e) { next(e) }
   })
