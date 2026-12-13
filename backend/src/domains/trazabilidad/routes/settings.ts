@@ -1,19 +1,18 @@
 import { Router } from 'express'
 import { getDb, getOperationsCollection, getMovementsCollection } from '../lib/mongodb.js'
 import { buildDbSettingsUpdate, sanitizeDbSettings } from '../lib/db-settings-update.js'
-import {
-  FEATURE_KEYS, DEFAULT_OPERATION_TYPES_LIMIT, TURNOS_API_URL,
-  readAllowed, type FeatureKey,
-} from '../lib/features.js'
+import { DEFAULT_OPERATION_TYPES_LIMIT } from '../lib/features.js'
+import { applyFeaturesUpdate } from '../lib/features-update.js'
+import { buildFeatureView } from '../lib/tracer-features-admin.js'
 import { isJwtRoot } from '../middleware/requireToken.js'
+
+// Las reglas de escritura de las funciones viven en lib/features-update.ts (ADR 0010); se reexporta para
+// quienes ya importaban `applyFeaturesUpdate` desde aquí.
+export { applyFeaturesUpdate }
 
 export const settingsRouter = Router()
 
 const COLLECTION = 'company_settings'
-
-function resetWhatsAppUnifiedCache() {
-  import('./whatsapp-web.js').then((m) => m.resetUnifiedCache?.()).catch(() => { /* noop */ })
-}
 
 /**
  * Extrae el folderId desde una URL de Google Drive.
@@ -447,16 +446,12 @@ settingsRouter.get('/features', async (req, res) => {
   try {
     const db = getDb()
     const doc = await db.collection(COLLECTION).findOne({ companyId }) as Record<string, unknown> | null
-    const allowed = readAllowed(doc)
-    // Valor EFECTIVO de una función: activa solo si (a) el ROOT la permitió y
-    // (b) la empresa NO la desactivó explícitamente (`doc[k] === false`).
-    // El root es la autoridad sobre QUÉ se permite; el admin de la empresa
-    // decide, dentro de lo permitido, si la usa o no. Antes se devolvía solo
-    // `allowed[k]`, así que al apagar una opción en Configuración el cambio se
-    // guardaba pero el GET la reportaba activa de nuevo (no se reflejaba en el
-    // registro). Incluir `doc[k]` hace que el guardado del admin surta efecto.
-    const eff = (k: FeatureKey) => allowed[k] === true && doc?.[k] !== false
-    const opLimit = typeof doc?.operationTypesLimit === 'number' ? doc.operationTypesLimit : DEFAULT_OPERATION_TYPES_LIMIT
+    // Valor EFECTIVO de una función: activa solo si (a) el ROOT la permitió y (b) la empresa NO la desactivó
+    // explícitamente (`doc[k] === false`). Lo calcula buildFeatureView, la misma función que usa el puente de
+    // Klock (/turnos/api/settings/tracer-features), para que las dos vistas no puedan divergir.
+    const view = buildFeatureView(doc)
+    const { allowed, effective, operationTypesLimit: opLimit } = view
+    const eff = (k: keyof typeof effective) => effective[k]
     res.json({
       sheetsEnabled: eff('sheetsEnabled'),
       activityLog: eff('activityLog'),
@@ -483,7 +478,7 @@ settingsRouter.get('/features', async (req, res) => {
       allowed,
       // Estado EFECTIVO del vínculo con turnos: solo activo si el root lo
       // permitió (whatsappUnified) Y existe TURNOS_API_URL (Req 7.4, 7.5).
-      integrations: { turnos: { linked: eff('whatsappUnified') && Boolean(TURNOS_API_URL) } },
+      integrations: { turnos: { linked: view.turnosLinked } },
     })
   } catch (err) {
     console.error('[settings] Error al leer features:', err)
@@ -505,6 +500,14 @@ settingsRouter.put('/features', async (req, res) => {
     // marca la pone requireToken en el servidor. El rol o el sessionId que trae
     // un token de trazabilidad no bastan (se pueden fabricar con su secreto).
     const isRoot = isJwtRoot(req)
+    // R6: una sesión de Tracer canjeada desde Klock (verificada y con `uid`) lleva el rol REAL del usuario; solo
+    // un admin puede cambiar las funciones. Las sesiones sin `uid` (tokens anteriores y flujo antiguo
+    // /auth/session) no traen un rol fiable y siguen pasando, igual que en requireModuleAccess.
+    const s = req.session
+    if (!isRoot && s?.verified && s.uid && s.role !== 'admin') {
+      res.status(403).json({ message: 'Solo un administrador puede cambiar las funciones de la empresa.', code: 'ADMIN_REQUIRED' })
+      return
+    }
     const $set = await applyFeaturesUpdate({ ...body, companyId }, isRoot)
     res.json({ message: 'Funciones actualizadas.', ...$set })
   } catch (err) {
@@ -521,57 +524,6 @@ settingsRouter.put('/features', async (req, res) => {
  */
 export async function applyRootFeatures(companyId: string, settings: Record<string, unknown>): Promise<void> {
   await applyFeaturesUpdate({ ...settings, companyId }, true)
-}
-
-async function applyFeaturesUpdate(body: Record<string, unknown>, isRoot: boolean): Promise<Record<string, unknown>> {
-  const companyId = String(body.companyId)
-  // Origen:
-  //  - root: define QUÉ se permite (allowedFeatures) además del valor; autoridad final.
-  //  - admin de empresa: solo puede cambiar funciones PERMITIDAS por el root.
-  {
-    const db = getDb()
-    const existing = await db.collection(COLLECTION).findOne({ companyId }) as Record<string, unknown> | null
-    const allowed = readAllowed(existing)
-
-    const $set: Record<string, unknown> = { companyId, updatedAt: new Date().toISOString() }
-
-    if (isRoot) {
-      // El root permite una función cuando la enciende; la deniega cuando la apaga.
-      const newAllowed = {} as Record<FeatureKey, boolean>
-      for (const k of FEATURE_KEYS) {
-        if (typeof body[k] === 'boolean') {
-          $set[k] = body[k]
-          newAllowed[k] = body[k] as boolean
-        } else {
-          newAllowed[k] = allowed[k]
-        }
-      }
-      $set.allowedFeatures = newAllowed
-      // El root también define el límite de tipos de operación personalizados.
-      if (typeof body.operationTypesLimit === 'number' && body.operationTypesLimit >= 0) {
-        $set.operationTypesLimit = Math.round(body.operationTypesLimit)
-      }
-      // El root también puede definir el correo destinatario inicial.
-      if (typeof body.emailTo === 'string') {
-        $set.emailTo = body.emailTo.trim()
-      }
-    } else {
-      // Admin de empresa: ignora cualquier función NO permitida por el root.
-      for (const k of FEATURE_KEYS) {
-        if (typeof body[k] === 'boolean') {
-          $set[k] = allowed[k] ? body[k] : false
-        }
-      }
-    }
-
-    await db.collection(COLLECTION).updateOne(
-      { companyId },
-      { $set },
-      { upsert: true },
-    )
-    resetWhatsAppUnifiedCache()
-    return $set
-  }
 }
 
 /**
