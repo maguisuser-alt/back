@@ -71,7 +71,7 @@ app.use(cors({
  * encontrada", marcas que se pierden). Súbelo cuando un frontend dependa de
  * rutas o reglas nuevas, junto con MIN_API_LEVEL en backend-failover.ts.
  */
-export const API_LEVEL = 3
+export const API_LEVEL = 4
 
 // ── Salud unificada (liveness + readiness por dominio) ──
 app.get('/health', (_req, res) => {
