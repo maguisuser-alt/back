@@ -55,7 +55,7 @@ test('catálogo: admin lo ve filtrado por enabledModules; quien tiene crear-carg
   const r = await call('GET', '/modules-catalog', tok('admin', 'admin'))
   assert.equal(r.status, 200)
   const j = await r.json() as { modules: Array<{ module: string; label: string; description: string; group: string; defaultLevel: string }>; tipo: string }
-  assert.deepEqual(j.modules.map((m) => m.module).sort(), ['academia', 'dashboard', 'informes', 'trazabilidad', 'turnos-fijos'])
+  assert.deepEqual(j.modules.map((m) => m.module).sort(), ['academia', 'configuracion', 'crear-cargos', 'crear-ubicaciones', 'dashboard', 'editar-empleados', 'editar-turnos', 'eliminar-empleados', 'eliminar-turnos', 'informes', 'invitar-empleados', 'permisos-ausencias', 'teletrabajo', 'trazabilidad', 'turnos-fijos'])
   assert.deepEqual(Object.keys(j.modules[0]).sort(), ['defaultLevel', 'description', 'group', 'label', 'module'])
   assert.equal((await call('GET', '/modules-catalog', tok('sup', 'operativo'))).status, 200)
   const forbidden = await call('GET', '/modules-catalog', tok('op', 'operativo'))

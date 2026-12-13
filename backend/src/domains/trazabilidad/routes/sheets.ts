@@ -18,8 +18,12 @@ import { parseDocument } from '../lib/document-parser.js'
 import { callGas } from '../lib/gas.js'
 import { appendRows } from '../lib/append-rows.js'
 import { pickColumns } from '../lib/pick-columns.js'
+import { requireUserFeature } from '../lib/feature-guard.js'
 
 export const sheetsRouter = Router()
+
+/** Subir documentos a la base de datos (DATA): control por usuario (empresa + cargo) en el servidor. */
+const requireDataImport = requireUserFeature('dataImport', 'Tu cargo no tiene permiso para subir documentos a la base de datos.')
 
 const COLLECTION = 'company_sheets'
 const SETTINGS_COLLECTION = 'company_settings'
@@ -76,7 +80,7 @@ async function isSheetsEnabled(companyId: string): Promise<boolean> {
  * Body: { fileName, mimeType, base64 }
  * Devuelve { headers, rows } sin crear nada.
  */
-sheetsRouter.post('/preview', async (req, res) => {
+sheetsRouter.post('/preview', requireDataImport, async (req, res) => {
   const { fileName, mimeType, base64 } = req.body ?? {}
   if (!base64 || !fileName) {
     res.status(400).json({ message: 'fileName y base64 son requeridos.' }); return
@@ -99,7 +103,7 @@ sheetsRouter.post('/preview', async (req, res) => {
  * los datos dentro de la aplicación, sin crear ninguna Google Sheet ni requerir
  * la configuración de Google Drive / Apps Script.
  */
-sheetsRouter.post('/import', async (req, res) => {
+sheetsRouter.post('/import', requireDataImport, async (req, res) => {
   const { companyId, fileName, mimeType, base64, sheetName, columns } = req.body ?? {}
 
   if (!companyId?.trim()) { res.status(400).json({ message: 'companyId es requerido.' }); return }
@@ -145,7 +149,7 @@ sheetsRouter.post('/import', async (req, res) => {
  * Body: { companyId, fileName, mimeType, base64, sheetName?, columns?: number[] }
  * Parsea el documento, crea el Sheet en Drive y guarda la referencia.
  */
-sheetsRouter.post('/', async (req, res) => {
+sheetsRouter.post('/', requireDataImport, async (req, res) => {
   const { companyId, fileName, mimeType, base64, sheetName, columns } = req.body ?? {}
 
   if (!companyId?.trim()) { res.status(400).json({ message: 'companyId es requerido.' }); return }
@@ -482,7 +486,7 @@ sheetsRouter.get('/:id/search', async (req, res) => {
  * Body: { companyId, rows, headers? }
  * Guarda las filas editadas en Mongo y actualiza la Google Sheet (best-effort).
  */
-sheetsRouter.put('/:id/rows', async (req, res) => {
+sheetsRouter.put('/:id/rows', requireDataImport, async (req, res) => {
   const { id } = req.params
   const { companyId, rows, headers } = req.body ?? {}
   if (!companyId?.trim()) { res.status(400).json({ message: 'companyId es requerido.' }); return }
@@ -565,7 +569,7 @@ async function persistSheetRows(doc: Record<string, unknown>, companyId: string,
  * Agrega las filas de un documento (ya leído con /preview) al FINAL de una
  * tabla existente. Las columnas se emparejan por nombre (ver lib/append-rows).
  */
-sheetsRouter.post('/:id/append', async (req, res) => {
+sheetsRouter.post('/:id/append', requireDataImport, async (req, res) => {
   const { id } = req.params
   const { companyId, headers, rows, codeColumn, skipDuplicates, addNewColumns } = req.body ?? {}
   const cid = typeof companyId === 'string' ? companyId.trim() : ''
@@ -678,7 +682,7 @@ sheetsRouter.post('/:id/sync', async (req, res) => {
  * Body/query: { companyId }
  * Elimina la Sheet de Drive (papelera) y borra la referencia en Mongo.
  */
-sheetsRouter.delete('/:id', async (req, res) => {
+sheetsRouter.delete('/:id', requireDataImport, async (req, res) => {
   const { id } = req.params
   const companyId = (req.body?.companyId ?? req.query.companyId) as string | undefined
   if (!companyId?.trim()) { res.status(400).json({ message: 'companyId es requerido.' }); return }

@@ -11,6 +11,7 @@ import { applyRootFeatures } from '../../trazabilidad/routes/settings.js'
 import { readTracerStates, toTracerState, type TracerState } from '../../trazabilidad/lib/tracer-features-admin.js'
 import { buildRootTracerSettings, flattenTracerState } from '../lib/root-tracer.js'
 import { diffChanges, insertConfigAudit, maskEmailList, recordConfigAudit } from '../lib/config-audit.js'
+import { assignableCatalog, baseModulesFor, controlledModulesFor, effectiveEnabledModules } from '../lib/position-access.js'
 import { defaultPermissionsByRole, type AccessModule, type CompanySettings, type CompanyType } from '../types.js'
 
 export const rootRouter = Router()
@@ -90,9 +91,11 @@ rootRouter.get('/companies', async (_request, response) => {
 
   // Estado real de trazabilidad (company_settings) con UNA sola consulta `$in`. Si falla, el panel usa la copia.
   let tracerStates: Record<string, TracerState> = {}
+  let tracerStatesOk = true
   try {
     tracerStates = await readTracerStates(companies.map((c) => c.id))
   } catch (err) {
+    tracerStatesOk = false
     console.error('[root] No se pudo leer el estado de trazabilidad:', err instanceof Error ? err.message : err)
   }
 
@@ -113,8 +116,18 @@ rootRouter.get('/companies', async (_request, response) => {
         tipo: company.tipo,
         activa: company.activa ?? true,
         enabledModules: company.enabledModules,
+        // Lo que ve el cargo: enabledModules ?? valores por defecto del tipo (el panel puede pintar lo mismo).
+        effectiveEnabledModules: effectiveEnabledModules(company.tipo ?? 'empresa', company.enabledModules),
+        // Módulos asignables a un cargo (interruptores del panel + base) y los base ("Incluido siempre").
+        assignableModules: assignableCatalog(company.tipo ?? 'empresa', company.enabledModules).map((e) => e.module),
+        baseModules: baseModulesFor(company.tipo ?? 'empresa'),
+        controlledModules: controlledModulesFor(company.tipo ?? 'empresa'),
         trazabilidadSettings: company.settings?.trazabilidadSettings,
-        ...(tracerStates[company.id] ? { tracerState: tracerStates[company.id] } : {}),
+        // Sin documento en company_settings el backend usa los valores por defecto: se informan igual.
+        // Si la lectura falló no se inventa un estado (el panel usa la copia).
+        ...(tracerStates[company.id]
+          ? { tracerState: tracerStates[company.id] }
+          : tracerStatesOk ? { tracerState: toTracerState({}) } : {}),
         adminCount,
         employeeCount,
         inactiveCount,
@@ -313,6 +326,8 @@ rootRouter.patch('/companies/:companyId/modules', async (request, response) => {
       pasteImage?: boolean
       // Opcionales: solo se aplican si llegan como booleanos (un panel viejo no las envía).
       locationsEnabled?: boolean
+      dataImport?: boolean
+      dataExport?: boolean
       watermark?: boolean
       watermarkDate?: boolean
       watermarkTime?: boolean
@@ -373,7 +388,7 @@ rootRouter.patch('/companies/:companyId/modules', async (request, response) => {
     tracerSynced = await syncTracerFeatures(companyId, syncPlan.sync)
     if (tracerSynced) {
       try {
-        tracerState = (await readTracerStates([companyId]))[companyId]
+        tracerState = (await readTracerStates([companyId]))[companyId] ?? toTracerState({})
         if (before && tracerState) {
           await recordConfigAudit({ insertAudit: insertConfigAudit }, {
             companyId, area: 'root-tracer', actorUserId: 'root',
@@ -392,7 +407,8 @@ rootRouter.patch('/companies/:companyId/modules', async (request, response) => {
       : 'Módulos actualizados correctamente.',
     enabledModules: cleanModules,
     trazabilidadSettings: update['settings.trazabilidadSettings'],
-    tracerSynced,
+    // true/false solo cuando llegaron ajustes de trazabilidad; false = el módulo se guardó pero la sincronización falló.
+    ...(tracerSynced !== undefined ? { tracerSynced } : {}),
     ...(tracerState ? { tracerState } : {}),
   })
 })

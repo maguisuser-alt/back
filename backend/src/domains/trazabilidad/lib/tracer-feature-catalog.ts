@@ -8,7 +8,7 @@
  *    en las claves definidas en el cargo; las demás conservan el valor actual de la empresa.
  */
 import { ADMIN_TRACER_KEYS, isAdminTracerKey, isRootOnlyTracerKey, type AdminTracerKey } from './tracer-features-admin.js'
-import { DEFAULT_ON_KEYS, type FeatureKey } from './features.js'
+import { DEFAULT_ON_KEYS, cascadeParents, type FeatureKey } from './features.js'
 
 export type TracerFeatureCatalogEntry = {
   key: AdminTracerKey
@@ -38,12 +38,16 @@ const META: Record<AdminTracerKey, Omit<TracerFeatureCatalogEntry, 'key' | 'defa
   whatsappAudio: { label: 'WhatsApp: audio', description: 'Mensajes de audio por WhatsApp.', group: 'WhatsApp', parent: 'whatsappUnified' },
   whatsappCatalog: { label: 'WhatsApp: catálogo', description: 'Catálogo por WhatsApp.', group: 'WhatsApp', parent: 'whatsappUnified' },
   whatsappDocument: { label: 'WhatsApp: documento', description: 'Documentos por WhatsApp.', group: 'WhatsApp', parent: 'whatsappUnified' },
-  sheetsEnabled: { label: 'Hojas de cálculo (Sheets)', description: 'Exportar a Google Sheets.', group: 'Integraciones' },
+  sheetsEnabled: { label: 'Base de datos (DATA)', description: 'Tablas de datos de la empresa y Google Sheets.', group: 'Integraciones' },
+  dataImport: { label: 'Subir documentos a la base de datos', description: 'Importar archivos (Excel, CSV, PDF) a las tablas de DATA.', group: 'Documentos', parent: 'sheetsEnabled' },
+  dataExport: { label: 'Descargar documentos y reportes', description: 'Exportar tablas y reportes (Excel, CSV, PDF) y enviarlos por WhatsApp.', group: 'Documentos', parent: 'sheetsEnabled' },
 }
 
 /** Catálogo de las funciones que el root permitió (claves no permitidas no aparecen). */
 export function tracerFeatureCatalog(allowed: Record<FeatureKey, boolean>): TracerFeatureCatalogEntry[] {
-  return ADMIN_TRACER_KEYS.filter((k) => allowed[k]).map((key) => ({
+  // Un hijo solo sale si su padre está permitido (el panel root muestra los hijos bajo su padre).
+  const visible = cascadeParents(allowed)
+  return ADMIN_TRACER_KEYS.filter((k) => visible[k]).map((key) => ({
     key, ...META[key], defaultValue: DEFAULT_ON_KEYS.includes(key),
   }))
 }
@@ -69,7 +73,8 @@ export function validateTracerFeatures(input: unknown, allowed: Record<FeatureKe
   if (unknown.length) return fail('INVALID_FEATURE', `Funciones desconocidas: ${unknown.join(', ')}.`, { keys: unknown })
   const notBool = entries.filter(([, v]) => typeof v !== 'boolean').map(([k]) => k)
   if (notBool.length) return fail('INVALID_FEATURE', 'Los valores deben ser verdadero o falso.', { keys: notBool })
-  const notAllowed = entries.filter(([k]) => !allowed[k as AdminTracerKey]).map(([k]) => k)
+  const visible = cascadeParents(allowed)
+  const notAllowed = entries.filter(([k]) => !visible[k as AdminTracerKey]).map(([k]) => k)
   if (notAllowed.length) {
     return fail('FEATURE_NOT_ALLOWED', `Funciones no habilitadas para tu empresa: ${notAllowed.join(', ')}.`, { keys: notAllowed })
   }
@@ -98,5 +103,6 @@ export function applyPositionFeatures(
   for (const k of ADMIN_TRACER_KEYS) {
     if (typeof cargo[k] === 'boolean') out[k] = allowed[k] === true && cargo[k] === true
   }
-  return out
+  // Un hijo con el padre apagado (por la empresa o por el cargo) queda apagado.
+  return cascadeParents(out)
 }
