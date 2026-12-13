@@ -590,7 +590,7 @@ export type CompanyLogoDoc = {
 }
 
 /** Auditoría de cambios de configuración (colección `configAudit`, ADR 0013). Sin IP ni user-agent. */
-export type ConfigAuditArea = 'settings' | 'branding' | 'logo' | 'tracer-features' | 'root-tracer'
+export type ConfigAuditArea = 'settings' | 'branding' | 'logo' | 'tracer-features' | 'root-tracer' | 'positions'
 export type ConfigAuditDoc = {
   id: string
   companyId: string
@@ -609,7 +609,14 @@ export type Position = {
   nombre: string
   descripcion?: string
   permissions: AccessModule[]
-  permissionLevels?: Record<string, PermissionLevel>  // module → 'view' | 'edit'
+  permissionLevels?: Record<string, PermissionLevel>  // module → 'view' | 'edit' | 'full'
+  /**
+   * true = los permisos del cargo se hacen cumplir también en Tracer y Horarios (ADR 0014).
+   * Ausente/false = comportamiento histórico (los documentos viejos no lo tienen).
+   */
+  accessExplicit?: boolean
+  accessUpdatedAt?: string
+  accessUpdatedBy?: string
   valorHora?: number
   activa: boolean
   createdAt: string
