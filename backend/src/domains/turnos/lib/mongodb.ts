@@ -65,6 +65,23 @@ export const getGroupsCollection = () => col<OperationGroup>('groups')
 export const getAccessAuditCollection = () => col<AccessAuditDoc>('accessAudit')
 
 /**
+ * Índices PARCIALES de `turns` para la solicitud de turno: no ocupan espacio en los turnos sin solicitud
+ * (cuenta en Atlas M0, 512 MB). El de `request.status + expiresAt` sirve a los jobs (vencer, despachar,
+ * recordar) que corren sin companyId; el de `supervisorNotice.status` al aviso al supervisor.
+ */
+function turnRequestIndexes(turns: Collection<Turn>) {
+  const partial = { partialFilterExpression: { 'request.id': { $exists: true } } }
+  return [
+    turns.createIndex({ 'request.id': 1 }, partial),
+    turns.createIndex({ companyId: 1, 'request.status': 1, 'request.expiresAt': 1 }, partial),
+    turns.createIndex({ 'request.waTo': 1, 'request.status': 1 }, partial),
+    turns.createIndex({ 'request.waMessageId': 1 }, partial),
+    turns.createIndex({ 'request.status': 1, 'request.expiresAt': 1 }, partial),
+    turns.createIndex({ 'request.supervisorNotice.status': 1 }, { partialFilterExpression: { 'request.supervisorNotice.status': { $exists: true } } }),
+  ]
+}
+
+/**
  * Crea (idempotente) los índices que aceleran las consultas más frecuentes.
  * Son pocos y livianos para no pasar el límite de 512 MB de Atlas M0.
  */
@@ -82,6 +99,16 @@ export async function ensureTurnosIndexes(): Promise<void> {
     users.createIndex({ companyId: 1 }),
     invitations.createIndex({ status: 1, expiresAt: 1 }),
     coreDb(DOMAIN).then((db) => db.collection('turnSwaps').createIndex({ companyId: 1, estado: 1, createdAt: -1 })),
+    ...turnRequestIndexes(turns),
+  ])
+  // Colecciones nuevas de solicitudes de turno y auditoría de permisos
+  const db = await coreDb(DOMAIN)
+  await Promise.all([
+    db.collection('turnRequestTokens').createIndex({ tokenHash: 1 }, { unique: true }),
+    // TTL: se limpia 7 días después de vencer (mientras tanto el enlace responde 410 "venció" y no 404)
+    db.collection('turnRequestTokens').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 7 * 24 * 3600 }),
+    db.collection('turnRequestTokens').createIndex({ requestId: 1 }),
+    db.collection('accessAudit').createIndex({ companyId: 1, targetUserId: 1, at: -1 }),
   ])
 }
 

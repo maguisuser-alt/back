@@ -16,7 +16,7 @@
  *  - POST /api/whatsapp-turnos/send-buttons → envía mensaje con botones
  */
 
-import { Router } from 'express'
+import { Router, type Request } from 'express'
 import {
   startWhatsAppTurnos, getStatus, getQrDataUrl, requestPairingCode, sendText, sendListMessage,
   sendButtonsMessage, sendImage, sendAlbum, sendDocument, sendAudio,
@@ -27,6 +27,23 @@ import { DEFAULT_CONFIG } from './whatsapp-config.js'
 import { sanitizeCustom } from '../lib/whatsapp-custom.js'
 import { getDb } from '../lib/mongodb.js'
 import { readDatabase } from '../lib/database.js'
+import { isInternalCall } from '../middleware/whatsapp-access.js'
+import { isTurnRequestsEnabled } from '../../../core/config.js'
+import { countWhatsAppPending } from '../lib/turn-request-notify.js'
+import { mongoTurnRequestRepo } from '../lib/turn-requests-mongo.js'
+import { runWhatsAppDispatch } from '../lib/turn-request-runtime.js'
+
+/**
+ * ¿La llamada puede operar sobre un turno de `turnCompanyId`? Las llamadas internas y el root pueden con
+ * cualquiera; el resto solo con turnos de su propia empresa (antes cualquier JWT válido leía y enviaba
+ * mensajes de turnos de OTRAS empresas: IDOR, hallazgo N1).
+ */
+export function canUseTurnOf(req: Request, turnCompanyId: string): boolean {
+  if (isInternalCall(req)) return true
+  const user = req.authUser
+  if (!user) return false
+  return user.role === 'root' || user.companyId === turnCompanyId
+}
 
 /** Construye las variables dinámicas (nombre, cargo, fecha...) de un turno. */
 function buildTurnVars(turn: any, worker: any, location: any): TemplateVars {
@@ -60,6 +77,24 @@ const VALID_TEMPLATES: TemplateKey[] = ['turno_confirmacion', 'turno_recordatori
 function reqUserId(req: { body?: any; query?: any }): string | undefined {
   return (req.body?.userId as string) || (req.query.userId as string) || undefined
 }
+
+/**
+ * POST /api/whatsapp-turnos/turn-requests/dispatch  (INTERNO)
+ * Lo usa el servidor de respaldo para "despertar" al principal y pedirle que despache el WhatsApp de las
+ * solicitudes de turno. Solo acepta la cabecera X-Ommex-Internal; un JWT de usuario NO basta.
+ * Responde 202 al instante y despacha en segundo plano.
+ */
+whatsappTurnosRouter.post('/turn-requests/dispatch', async (req, res) => {
+  if (!isInternalCall(req)) { res.status(403).json({ code: 'FORBIDDEN', message: 'Solo para llamadas internas.' }); return }
+  if (!isTurnRequestsEnabled()) { res.status(202).json({ queued: 0 }); return }
+  try {
+    const queued = await countWhatsAppPending({ repo: mongoTurnRequestRepo }, Date.now())
+    res.status(202).json({ queued })
+    if (queued > 0) setImmediate(() => { void runWhatsAppDispatch().catch(() => {}) })
+  } catch {
+    res.status(202).json({ queued: 0 })
+  }
+})
 
 whatsappTurnosRouter.get('/status', (req, res) => {
   const companyId = (req.query.companyId as string) || undefined
@@ -268,7 +303,7 @@ whatsappTurnosRouter.get('/turn-template', async (req, res) => {
   try {
     const db = await readDatabase()
     const turn = db.turns.find((t) => t.id === turnId)
-    if (!turn) { res.status(404).json({ message: 'Turno no encontrado.' }); return }
+    if (!turn || !canUseTurnOf(req, turn.companyId)) { res.status(404).json({ message: 'Turno no encontrado.' }); return }
     const worker = turn.assignedToUserId ? db.users.find((u) => u.id === turn.assignedToUserId) : undefined
     const location = turn.locationId ? db.locations.find((l) => l.id === turn.locationId) : undefined
 
@@ -318,7 +353,7 @@ whatsappTurnosRouter.post('/send-turn-confirmation', async (req, res) => {
   try {
     const db = await readDatabase()
     const turn = db.turns.find((t) => t.id === turnId)
-    if (!turn) { res.status(404).json({ message: 'Turno no encontrado.' }); return }
+    if (!turn || !canUseTurnOf(req, turn.companyId)) { res.status(404).json({ message: 'Turno no encontrado.' }); return }
 
     const worker = turn.assignedToUserId
       ? db.users.find((u) => u.id === turn.assignedToUserId)

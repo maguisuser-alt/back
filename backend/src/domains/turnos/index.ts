@@ -13,6 +13,7 @@ import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
 import { rejectMongoOperators } from '../../core/sanitize.js'
 import { loginRateLimit } from '../../core/rate-limit.js'
 import { requireWhatsAppTurnosAccess } from './middleware/whatsapp-access.js'
+import { requireAuth } from './middleware/auth.js'
 import { openApiDocument } from './lib/openapi.js'
 import { authRouter } from './routes/auth.js'
 import { rootRouter } from './routes/root.js'
@@ -30,6 +31,12 @@ import { swapsRouter } from './routes/swaps.js'
 import { reportsRouter } from './routes/reports.js'
 import { whatsappTurnosRouter } from './routes/whatsapp-turnos.js'
 import { whatsappConfigRouter } from './routes/whatsapp-config.js'
+import { createTurnRequestsRouter } from './routes/turn-requests.js'
+import { createPublicTurnRequestLimiter, createPublicTurnRequestsRouter } from './routes/public-turn-requests.js'
+import { createTurnRequestsDeps } from './lib/turn-request-runtime.js'
+import { mongoTurnRequestRepo } from './lib/turn-requests-mongo.js'
+import { getCompaniesCollection } from './lib/mongodb.js'
+import { runTurnRequestJobs, runTurnRequestWhatsAppJobs } from './jobs/turnRequests.js'
 import { isWhatsAppTurnosEnabled, resumeSavedSessions, reconnectDroppedSessions } from './lib/whatsapp-turnos.js'
 import { connectMongo, ensureTurnosIndexes } from './lib/mongodb.js'
 import { runAutoCloseShifts } from './jobs/autoCloseShifts.js'
@@ -69,6 +76,17 @@ turnosRouter.use(jsonDefault)
 // Rechaza operadores de MongoDB en el body (inyección NoSQL, QA-12).
 turnosRouter.use(rejectMongoOperators)
 
+// Enlace público de respuesta a una solicitud de turno: SIN sesión, con límite de tasa por IP.
+// Va antes de las rutas con requireAuth. Ver routes/public-turn-requests.ts.
+turnosRouter.use('/api/public/turn-requests', createPublicTurnRequestLimiter(), createPublicTurnRequestsRouter({
+  repo: mongoTurnRequestRepo,
+  now: () => Date.now(),
+  async getCompanyName(companyId) {
+    const c = (await (await getCompaniesCollection()).findOne({ id: companyId } as never, { projection: { _id: 0, nombre: 1 } })) as { nombre?: string } | null
+    return c?.nombre ?? ''
+  },
+}))
+
 turnosRouter.use('/api/auth', authRouter)
 turnosRouter.use('/api/root', rootRouter)
 turnosRouter.use('/api/attendance', attendanceRouter)
@@ -81,6 +99,8 @@ turnosRouter.use('/api/positions', positionsRouter)
 turnosRouter.use('/api/settings', settingsRouter)
 turnosRouter.use('/api/users', usersRouter)
 turnosRouter.use('/api/turns', turnsRouter)
+// Solicitudes de turno con respuesta (plan 2026-12-12). Kill switch: TURN_REQUESTS_ENABLED=false.
+turnosRouter.use('/api/turn-requests', requireAuth, createTurnRequestsRouter(createTurnRequestsDeps()))
 turnosRouter.use('/api/swaps', swapsRouter)
 turnosRouter.use('/api/reports', reportsRouter)
 
@@ -99,6 +119,7 @@ if (isWhatsAppTurnosEnabled()) {
 
 const AUTO_CLOSE_INTERVAL_MS = 10 * 60 * 1000
 const REMINDER_INTERVAL_MS = 5 * 60 * 1000
+const TURN_REQUEST_INTERVAL_MS = 60 * 1000
 
 /** Evita programar el mantenimiento de WhatsApp más de una vez. */
 let whatsappMaintenanceStarted = false
@@ -134,5 +155,11 @@ export async function initTurnos(): Promise<void> {
   setInterval(() => { void runCleanup().catch(() => {}) }, CLEANUP_INTERVAL_MS)
   // Recordatorios de turno por WhatsApp (no hace nada si el canal está apagado)
   // En el servidor de respaldo (modo reenvío) los envía solo el principal.
+  // Solicitudes de turno: vencer, avisar y despachar correo en AMBOS servidores (idempotente, con reclamo);
+  // WhatsApp y recordatorio solo en el principal. Retraso inicial para no competir con el arranque.
+  setTimeout(() => {
+    setInterval(() => { void runTurnRequestJobs().catch((e) => console.warn('[solicitudes]', e instanceof Error ? e.name : 'error')) }, TURN_REQUEST_INTERVAL_MS)
+    if (!isWhatsAppRelay()) setInterval(() => { void runTurnRequestWhatsAppJobs().catch((e) => console.warn('[solicitudes]', e instanceof Error ? e.name : 'error')) }, TURN_REQUEST_INTERVAL_MS)
+  }, 20_000)
   if (!isWhatsAppRelay()) setInterval(() => { void runTurnReminders().catch((e) => console.warn('[recordatorios]', e instanceof Error ? e.message : e)) }, REMINDER_INTERVAL_MS)
 }

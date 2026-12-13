@@ -247,7 +247,7 @@ async function sent() {
 const resp = (rid: string, over: Partial<Parameters<typeof lib.applyResponse>[1]> = {}) =>
   lib.applyResponse(repo, { requestId: rid, decision: 'aceptar', via: 'enlace', nowMs: NOW + 5000, applyTurnEffects: true, ...over })
 
-test('enviada → aceptada (enlace): el turno pasa a confirmado y los tokens se borran', async () => {
+test('enviada → aceptada (enlace): el turno pasa a confirmado', async () => {
   const rid = await sent()
   const r = await resp(rid)
   assert.ok(r.ok && !r.deduped && r.status === 'aceptada')
@@ -256,7 +256,8 @@ test('enviada → aceptada (enlace): el turno pasa a confirmado y los tokens se 
   assert.equal(t.request!.status, 'aceptada')
   assert.equal(t.request!.respondedVia, 'enlace')
   assert.equal(t.request!.events.at(-1)!.type, 'aceptada')
-  assert.equal(repo.tokens.size, 0)
+  assert.equal(repo.tokens.size, 1) // se conserva hasta el TTL para poder mostrar "ya respondiste"
+
 })
 
 test('enviada → rechazada: estado rechazado, motivo y novedad de rechazo, aviso al supervisor pendiente', async () => {
@@ -269,7 +270,7 @@ test('enviada → rechazada: estado rechazado, motivo y novedad de rechazo, avis
   assert.equal(t.novedades?.length, 1)
   assert.equal(t.novedades![0].tipo, 'rechazo')
   assert.equal(t.request!.reason, 'No puedo ese día')
-  assert.deepEqual(t.request!.supervisorNotice, { status: 'pendiente' })
+  assert.deepEqual(t.request!.supervisorNotice, { status: 'pendiente', kind: 'rechazada' })
 })
 
 test('applyResponse es idempotente: misma decisión → deduped sin escribir; otra decisión por enlace → ALREADY_RESPONDED', async () => {
@@ -405,9 +406,9 @@ test('vencer: solo enviadas con expiresAt cumplido; no cambia Turn.estado; avisa
   const t = repo.get('t1')
   assert.equal(t.request!.status, 'vencida')
   assert.equal(t.estado, 'asignado')
-  assert.deepEqual(t.request!.supervisorNotice, { status: 'pendiente' })
+  assert.deepEqual(t.request!.supervisorNotice, { status: 'pendiente', kind: 'vencida' })
   assert.equal(t.request!.events.at(-1)!.type, 'vencida')
-  assert.equal(repo.tokens.size, 0)
+  assert.equal(repo.tokens.size, 1) // el enlace vencido seguirá respondiendo 410 hasta el TTL
   void rid
 })
 

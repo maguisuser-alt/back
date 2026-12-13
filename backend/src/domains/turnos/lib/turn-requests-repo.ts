@@ -7,7 +7,7 @@
  * punto ('request.status', 'estado'...). La implementación de Mongo vive en
  * turn-requests-mongo.ts.
  */
-import type { Turn, TurnNovedad, TurnRequestEvent, TurnRequestStatus, TurnStatus } from '../types.js'
+import type { Turn, TurnNovedad, TurnRequestChannelName, TurnRequestEvent, TurnRequestStatus, TurnStatus } from '../types.js'
 
 export const MAX_EVENTS = 30
 
@@ -32,7 +32,17 @@ export type CasFilter = {
   noCheckIn?: boolean
   /** request.expiresAt <= valor (ISO). */
   expiredBefore?: string
+  /** Reclamo del canal: 'pendiente' con nextAttemptAt <= ahora, o 'enviando' con claimedAt <= staleIso (reclamo caducado). */
+  channelClaimable?: { name: TurnRequestChannelName; nowIso: string; staleIso: string }
+  /** El canal debe estar en este estado (solo quien lo reclamó escribe el resultado). */
+  channelStatusIs?: { name: TurnRequestChannelName; status: string }
+  /** Aviso al supervisor reclamable: 'pendiente' o 'enviando' con reclamo caducado. */
+  noticeClaimable?: { staleIso: string }
+  /** Recordatorio vencido: reminderAt <= ahora y aún sin reminderSentAt. */
+  reminderDue?: { nowIso: string }
 }
+
+export type JobKind = 'whatsapp' | 'correo' | 'notice' | 'reminder'
 
 export type TokenDoc = {
   tokenHash: string
@@ -73,6 +83,8 @@ export interface TurnRequestRepo {
   listBoard(query: BoardQuery): Promise<Turn[]>
   /** Solicitudes 'enviada' con expiresAt <= nowIso (máx. `limit`). */
   findDue(nowIso: string, limit: number): Promise<Turn[]>
+  /** Candidatos de los jobs de despacho (se reclaman luego con `cas` + el filtro de reclamo). */
+  findJobCandidates(kind: JobKind, nowIso: string, staleIso: string, limit: number): Promise<Turn[]>
 }
 
 // ── Utilidades puras (las usa la versión en memoria y las pruebas) ──────────
@@ -97,6 +109,12 @@ function unsetPath(obj: any, path: string): void {
   delete cur[keys[keys.length - 1]]
 }
 
+function channelClaimable(ch: { status: string; nextAttemptAt?: string; claimedAt?: string }, nowIso: string, staleIso: string): boolean {
+  if (ch.status === 'pendiente') return (ch.nextAttemptAt ?? '') <= nowIso
+  if (ch.status === 'enviando') return (ch.claimedAt ?? '') <= staleIso
+  return false
+}
+
 /** ¿El turno cumple el filtro? (misma semántica que el filtro de Mongo.) */
 export function matchesFilter(turn: Turn, f: CasFilter): boolean {
   if (f.turnId !== undefined && turn.id !== f.turnId) return false
@@ -108,6 +126,19 @@ export function matchesFilter(turn: Turn, f: CasFilter): boolean {
   if (f.estadoIn && !f.estadoIn.includes(turn.estado)) return false
   if (f.noCheckIn && turn.attendance?.checkIn) return false
   if (f.expiredBefore !== undefined && !(turn.request && turn.request.expiresAt <= f.expiredBefore)) return false
+  if (f.channelClaimable) {
+    const ch = turn.request?.channels?.[f.channelClaimable.name]
+    if (!ch || !channelClaimable(ch, f.channelClaimable.nowIso, f.channelClaimable.staleIso)) return false
+  }
+  if (f.channelStatusIs && turn.request?.channels?.[f.channelStatusIs.name]?.status !== f.channelStatusIs.status) return false
+  if (f.noticeClaimable) {
+    const n = turn.request?.supervisorNotice
+    if (!n || !(n.status === 'pendiente' || (n.status === 'enviando' && (n.claimedAt ?? '') <= f.noticeClaimable.staleIso))) return false
+  }
+  if (f.reminderDue) {
+    const r = turn.request
+    if (!r || !r.reminderAt || r.reminderAt > f.reminderDue.nowIso || r.reminderSentAt) return false
+  }
   return true
 }
 
@@ -204,5 +235,17 @@ export class MemoryTurnRequestRepo implements TurnRequestRepo {
       .filter((t) => t.request?.status === 'enviada' && t.request.expiresAt <= nowIso)
       .slice(0, limit)
       .map((t) => structuredClone(t))
+  }
+  async findJobCandidates(kind: JobKind, nowIso: string, staleIso: string, limit: number) {
+    const pick = (t: Turn): boolean => {
+      const r = t.request
+      if (!r) return false
+      if (kind === 'whatsapp' || kind === 'correo') {
+        return r.status === 'enviada' && matchesFilter(t, { channelClaimable: { name: kind, nowIso, staleIso } })
+      }
+      if (kind === 'reminder') return r.status === 'enviada' && matchesFilter(t, { reminderDue: { nowIso } })
+      return matchesFilter(t, { noticeClaimable: { staleIso } })
+    }
+    return [...this.turns.values()].filter(pick).slice(0, limit).map((t) => structuredClone(t))
   }
 }
