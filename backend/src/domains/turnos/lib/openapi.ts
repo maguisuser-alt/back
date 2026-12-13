@@ -292,6 +292,94 @@ export const openApiDocument = {
         },
       },
     },
+    '/api/companies/me/branding': {
+      get: {
+        tags: ['Configuración'],
+        summary: 'Marca de la empresa (color y logo) con ETag; responde 304 con If-None-Match',
+        security: [{ bearerAuth: [] }],
+        responses: {
+          '200': { description: 'BrandingView: { companyId, primaryColor|null, version, logo|null, updatedAt|null }' },
+          '304': { description: 'Sin cambios' },
+          '404': { description: 'COMPANY_NOT_FOUND' },
+        },
+      },
+    },
+    '/api/settings': {
+      get: {
+        tags: ['Configuración'],
+        summary: 'Ajustes de la empresa y último cambio (solo admin)',
+        security: [{ bearerAuth: [] }],
+        responses: { '200': { description: '{ tipo, enabledModules, settings, lastChange }' }, '403': { description: 'Solo administradores' } },
+      },
+      patch: {
+        tags: ['Configuración'],
+        summary: 'Cambia ajustes con lista blanca y validación por módulo (solo admin). enabledModules solo lo cambia el root.',
+        security: [{ bearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', properties: { settings: { type: 'object' }, enabledModules: { type: 'array', items: { type: 'string' } } } } } } },
+        responses: {
+          '200': { description: '{ message, tipo, enabledModules, settings, lastChange, ignoredKeys? }' },
+          '400': { description: 'INVALID_SETTING | INVALID_BODY' },
+          '403': { description: 'ROOT_ONLY_FIELD | SETTING_NOT_AVAILABLE' },
+          '404': { description: 'COMPANY_NOT_FOUND' },
+        },
+      },
+    },
+    '/api/settings/audit': {
+      get: {
+        tags: ['Configuración'],
+        summary: 'Historial de cambios de configuración (área opcional, máx. 50)',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: 'area', in: 'query', schema: { type: 'string', enum: ['settings', 'branding', 'logo', 'tracer-features', 'root-tracer'] } },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 20 } },
+        ],
+        responses: { '200': { description: '{ items: [{ area, actorName, changes, at }] }' } },
+      },
+    },
+    '/api/settings/branding': {
+      put: {
+        tags: ['Configuración'],
+        summary: 'Color de la empresa (#RRGGBB o null para restablecer) con control de versión',
+        security: [{ bearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['primaryColor', 'expectedVersion'], properties: { primaryColor: { type: 'string', nullable: true, example: '#0E7C66' }, expectedVersion: { type: 'integer' } } } } } },
+        responses: { '200': { description: 'BrandingView' }, '400': { description: 'INVALID_COLOR | INVALID_BODY' }, '409': { description: 'VERSION_CONFLICT con details.current' } },
+      },
+    },
+    '/api/settings/branding/logo': {
+      put: {
+        tags: ['Configuración'],
+        summary: 'Logo PNG o JPG (≤ 96 KB) como data URL',
+        security: [{ bearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['dataUrl', 'expectedVersion'], properties: { dataUrl: { type: 'string' }, expectedVersion: { type: 'integer' } } } } } },
+        responses: { '200': { description: 'BrandingView' }, '400': { description: 'INVALID_IMAGE' }, '409': { description: 'VERSION_CONFLICT' }, '413': { description: 'IMAGE_TOO_LARGE' }, '415': { description: 'UNSUPPORTED_IMAGE' } },
+      },
+      delete: {
+        tags: ['Configuración'],
+        summary: 'Quita el logo (expectedVersion en la query)',
+        security: [{ bearerAuth: [] }],
+        responses: { '200': { description: 'BrandingView' }, '409': { description: 'VERSION_CONFLICT' } },
+      },
+    },
+    '/api/settings/tracer-features': {
+      get: {
+        tags: ['Configuración'],
+        summary: 'Opciones de trazabilidad que el root permitió a la empresa (solo esas) con su valor efectivo',
+        security: [{ bearerAuth: [] }],
+        responses: { '200': { description: '{ available, features, emailTo, operationTypesLimit, integrations, lastChange }' } },
+      },
+      put: {
+        tags: ['Configuración'],
+        summary: 'Cambia opciones permitidas de trazabilidad y el correo destinatario',
+        security: [{ bearerAuth: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', properties: { features: { type: 'object', additionalProperties: { type: 'boolean' } }, emailTo: { type: 'string' } } } } } },
+        responses: {
+          '200': { description: 'Estado nuevo (misma forma que el GET)' },
+          '400': { description: 'INVALID_BODY | INVALID_EMAIL' },
+          '403': { description: 'ROOT_ONLY_FEATURE | FEATURE_NOT_ALLOWED' },
+          '409': { description: 'TRAZABILIDAD_DISABLED' },
+        },
+      },
+    },
     '/api/attendance/biometric-status': {
       get: {
         tags: ['Attendance'],
