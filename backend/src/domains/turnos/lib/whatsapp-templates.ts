@@ -134,7 +134,7 @@ export async function sendTemplate(
   // Si el usuario envió un mensaje editado desde el modal, se usa ese;
   // si no, la plantilla de la empresa (o la de por defecto).
   let template = (overrideTemplate && overrideTemplate.trim()) ? overrideTemplate : cfg.template
-  if (extra?.ensureRespuesta && vars.respuesta && !template.includes('{respuesta}')) template += '\n\nResponde aquí: {respuesta}'
+  if (extra?.ensureRespuesta && vars.respuesta && !template.includes('{respuesta}') && !template.includes('{link}')) template += '\n\nResponde aquí: {respuesta}'
   const baseText = interpolate(template, vars)
 
   if (extra?.buttons?.length) {

@@ -223,3 +223,23 @@ test('los registros no contienen correos ni teléfonos', async () => {
   assert.ok(logs.every((l) => !/ejemplo\.com|3001234567/.test(l)))
   assert.ok(!/ejemplo\.com|3001234567/.test(JSON.stringify(repo.get('t1').request!.channels)))
 })
+
+// ── {link} alias de {respuesta} y variables compartidas con la vista previa ──
+import { interpolate } from './whatsapp-templates.ts'
+import { buildTurnTemplateVars as buildVars } from './turn-request-notify.ts'
+
+test('buildTurnTemplateVars: link es alias de respuesta, fecha legible y primer nombre', () => {
+  const turn = { fecha: '2026-12-14', hora: '08:00', horaFin: '16:00', locationNombre: 'Bodega Norte' } as never
+  const ctx = { worker: { nombreCompleto: 'Carlos Alberto Pérez', cargo: 'Operario' }, location: { latitud: '4.1', longitud: '-74.2' }, company: { id: 'c', nombre: 'X' } } as never
+  const v = buildVars(turn, ctx, 'https://app.test/turno/abc')
+  assert.equal(v.link, 'https://app.test/turno/abc')
+  assert.equal(v.respuesta, v.link)
+  assert.equal(v.nombre, 'Carlos')
+  assert.match(v.fecha, /lunes, 14 de diciembre/)
+  assert.equal(v.hora, '08:00 - 16:00')
+  assert.equal(v.mapa, 'https://maps.google.com/?q=4.1,-74.2')
+  assert.equal(interpolate('Hola {nombre}, responde en {link}', v), 'Hola Carlos, responde en https://app.test/turno/abc')
+  // sin enlace no queda "undefined" ni se rompe
+  assert.equal(buildVars(turn, ctx).link, '')
+  assert.equal(buildVars(turn, { worker: null, location: null } as never).nombre, '')
+})

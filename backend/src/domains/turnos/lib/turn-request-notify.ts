@@ -78,18 +78,23 @@ export function formatDeadline(iso: string, timezone = 'America/Bogota'): string
 
 export const turnHorario = (t: Pick<Turn, 'hora' | 'horaFin'>) => (t.horaFin ? `${t.hora} - ${t.horaFin}` : t.hora)
 
-/** Variables de la plantilla de WhatsApp (mismas que las del envío de confirmación). */
+/**
+ * Variables de la plantilla de la solicitud (WhatsApp y recordatorio). GET /whatsapp-turnos/turn-template?for=request
+ * usa esta MISMA función para la vista previa, así lo que ve el supervisor es lo que recibe el trabajador.
+ * `link` es alias de `respuesta` (plantillas de empresa escritas con {link}); fecha y nombre van con el mismo
+ * formato que el correo (fecha legible y primer nombre).
+ */
 export function buildTurnTemplateVars(turn: Turn, ctx: RequestContext, respuestaUrl?: string) {
   const loc = ctx.location
   const mapa = loc?.latitud && loc?.longitud ? `https://maps.google.com/?q=${loc.latitud},${loc.longitud}` : (loc?.direccion ?? '')
   return {
-    nombre: ctx.worker?.nombreCompleto,
+    nombre: ctx.worker?.nombreCompleto?.trim() ? firstName(ctx.worker.nombreCompleto) : '',
     cargo: ctx.worker?.cargo,
-    fecha: turn.fecha,
+    fecha: formatTurnDate(turn.fecha),
     hora: turnHorario(turn),
     ubicacion: turn.locationNombre ?? loc?.nombre ?? '',
     mapa,
-    link: undefined as string | undefined,
+    link: respuestaUrl ?? '',
     respuesta: respuestaUrl ?? '',
   }
 }
