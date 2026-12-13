@@ -8,6 +8,9 @@ import { requireAuth, requireRoot } from '../middleware/auth.js'
 import { invalidateAccess } from '../lib/access-cache.js'
 import { checkStatusChange } from '../lib/user-admin.js'
 import { applyRootFeatures } from '../../trazabilidad/routes/settings.js'
+import { readTracerStates, toTracerState, type TracerState } from '../../trazabilidad/lib/tracer-features-admin.js'
+import { buildRootTracerSettings, flattenTracerState } from '../lib/root-tracer.js'
+import { diffChanges, insertConfigAudit, maskEmailList, recordConfigAudit } from '../lib/config-audit.js'
 import { defaultPermissionsByRole, type AccessModule, type CompanySettings, type CompanyType } from '../types.js'
 
 export const rootRouter = Router()
@@ -85,6 +88,14 @@ rootRouter.get('/companies', async (_request, response) => {
 
   const companies = await companiesCol.find({}).toArray()
 
+  // Estado real de trazabilidad (company_settings) con UNA sola consulta `$in`. Si falla, el panel usa la copia.
+  let tracerStates: Record<string, TracerState> = {}
+  try {
+    tracerStates = await readTracerStates(companies.map((c) => c.id))
+  } catch (err) {
+    console.error('[root] No se pudo leer el estado de trazabilidad:', err instanceof Error ? err.message : err)
+  }
+
   const companiesWithStats = await Promise.all(
     companies.map(async (company) => {
       const adminCount = await usersCol.countDocuments({ companyId: company.id, role: 'admin' })
@@ -103,6 +114,7 @@ rootRouter.get('/companies', async (_request, response) => {
         activa: company.activa ?? true,
         enabledModules: company.enabledModules,
         trazabilidadSettings: company.settings?.trazabilidadSettings,
+        ...(tracerStates[company.id] ? { tracerState: tracerStates[company.id] } : {}),
         adminCount,
         employeeCount,
         inactiveCount,
@@ -299,6 +311,12 @@ rootRouter.patch('/companies/:companyId/modules', async (request, response) => {
       addProduct?: boolean
       selectImage?: boolean
       pasteImage?: boolean
+      // Opcionales: solo se aplican si llegan como booleanos (un panel viejo no las envía).
+      locationsEnabled?: boolean
+      watermark?: boolean
+      watermarkDate?: boolean
+      watermarkTime?: boolean
+      watermarkLocation?: boolean
       mfeEnabled?: boolean
       mfeExposeComponents?: boolean
       mfeEventBus?: boolean
@@ -317,36 +335,19 @@ rootRouter.patch('/companies/:companyId/modules', async (request, response) => {
   const companiesCol = await getCompaniesCollection()
 
   const update: Record<string, unknown> = { enabledModules: cleanModules }
+  let syncPlan: ReturnType<typeof buildRootTracerSettings> | null = null
   if (trazabilidadSettings && typeof trazabilidadSettings === 'object') {
-    const opLimitRaw = trazabilidadSettings.operationTypesLimit
-    const operationTypesLimit = typeof opLimitRaw === 'number' && opLimitRaw >= 0
-      ? Math.round(opLimitRaw)
-      : 0
-    update['settings.trazabilidadSettings'] = {
-      sheetsEnabled: Boolean(trazabilidadSettings.sheetsEnabled),
-      activityLog: Boolean(trazabilidadSettings.activityLog),
-      sendEmail: Boolean(trazabilidadSettings.sendEmail),
-      emailTo: (trazabilidadSettings.emailTo ?? '').trim(),
-      whatsappTrazabilidad: Boolean(trazabilidadSettings.whatsappTrazabilidad),
-      whatsappUnified: Boolean(trazabilidadSettings.whatsappUnified),
-      whatsappAudio: Boolean(trazabilidadSettings.whatsappAudio),
-      whatsappCatalog: Boolean(trazabilidadSettings.whatsappCatalog),
-      whatsappDocument: Boolean(trazabilidadSettings.whatsappDocument),
-      markerEditor: Boolean(trazabilidadSettings.markerEditor),
-      registrarActividad: Boolean(trazabilidadSettings.registrarActividad),
-      // Encendidas por defecto (igual que en trazabilidad): solo se apagan si
-      // el root las desactiva explícitamente. Un panel viejo que no las envía
-      // no las apaga.
-      scannerEnabled: trazabilidadSettings.scannerEnabled !== false,
-      addProduct: trazabilidadSettings.addProduct !== false,
-      selectImage: trazabilidadSettings.selectImage !== false,
-      pasteImage: trazabilidadSettings.pasteImage !== false,
-      mfeEnabled: Boolean(trazabilidadSettings.mfeEnabled),
-      mfeExposeComponents: Boolean(trazabilidadSettings.mfeExposeComponents),
-      mfeEventBus: Boolean(trazabilidadSettings.mfeEventBus),
-      mfeDisableSharedPermissions: Boolean(trazabilidadSettings.mfeDisableSharedPermissions),
-      operationTypesLimit,
+    // Copia anterior del correo: el root solo lo propaga a company_settings si lo cambió (ADR 0010).
+    const prev = (await companiesCol.findOne(
+      { id: companyId } as never,
+      { projection: { _id: 0, 'settings.trazabilidadSettings.emailTo': 1 } },
+    )) as { settings?: { trazabilidadSettings?: { emailTo?: string } } } | null
+    if (!prev) {
+      response.status(404).json({ message: 'Empresa no encontrada.' })
+      return
     }
+    syncPlan = buildRootTracerSettings(trazabilidadSettings as Record<string, unknown>, prev.settings?.trazabilidadSettings?.emailTo)
+    update['settings.trazabilidadSettings'] = syncPlan.copy
   }
 
   const result = await companiesCol.updateOne(
@@ -364,8 +365,25 @@ rootRouter.patch('/companies/:companyId/modules', async (request, response) => {
   // Los ajustes de trazabilidad se aplican antes de responder: el root sabe si
   // llegaron (antes se lanzaban en segundo plano y se perdían sin aviso).
   let tracerSynced: boolean | undefined
-  if (trazabilidadSettings && typeof trazabilidadSettings === 'object') {
-    tracerSynced = await syncTracerFeatures(companyId, update['settings.trazabilidadSettings'] as Record<string, unknown>)
+  let tracerState: TracerState | undefined
+  if (syncPlan) {
+    // Estado previo para auditar solo lo que cambió (de buen esfuerzo: nunca bloquea al root).
+    let before: TracerState | undefined
+    try { before = (await readTracerStates([companyId]))[companyId] ?? toTracerState({}) } catch { before = undefined }
+    tracerSynced = await syncTracerFeatures(companyId, syncPlan.sync)
+    if (tracerSynced) {
+      try {
+        tracerState = (await readTracerStates([companyId]))[companyId]
+        if (before && tracerState) {
+          await recordConfigAudit({ insertAudit: insertConfigAudit }, {
+            companyId, area: 'root-tracer', actorUserId: 'root',
+            changes: diffChanges(flattenTracerState(before), flattenTracerState(tracerState), { emailTo: (v) => maskEmailList(String(v ?? '')) }),
+          })
+        }
+      } catch (err) {
+        console.error('[root] No se pudo leer o auditar el estado de trazabilidad:', err instanceof Error ? err.message : err)
+      }
+    }
   }
 
   response.json({
@@ -375,6 +393,7 @@ rootRouter.patch('/companies/:companyId/modules', async (request, response) => {
     enabledModules: cleanModules,
     trazabilidadSettings: update['settings.trazabilidadSettings'],
     tracerSynced,
+    ...(tracerState ? { tracerState } : {}),
   })
 })
 
