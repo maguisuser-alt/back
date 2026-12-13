@@ -18,7 +18,7 @@
  * misma petición produce el mismo documento.
  */
 import { connectToMongo } from './mongodb.js'
-import { FEATURE_KEYS, readAllowed, type FeatureKey } from './features.js'
+import { FEATURE_KEYS, INHERITING_KEYS, readAllowed, type FeatureKey } from './features.js'
 
 export const SETTINGS_COLLECTION = 'company_settings'
 
@@ -76,7 +76,14 @@ export function planFeaturesUpdate(existing: Doc | null, body: Doc, isRoot: bool
         if (a && typeof prefs[k] !== 'boolean' && typeof stored === 'boolean') prefsChanges[k] = stored
       }
     }
-    $set.allowedFeatures = newAllowed
+    // Las claves que heredan del padre y no se enviaron no se fijan: siguen heredando (si no, un panel viejo
+    // congelaría su valor y dejaría de seguir a sheetsEnabled).
+    const storedAllowed = isPlainObject(existing?.allowedFeatures) ? (existing!.allowedFeatures as Doc) : {}
+    const toStore: Doc = { ...newAllowed }
+    for (const k of INHERITING_KEYS) {
+      if (typeof body[k] !== 'boolean' && typeof storedAllowed[k] !== 'boolean') delete toStore[k]
+    }
+    $set.allowedFeatures = toStore
     if (typeof body.operationTypesLimit === 'number' && body.operationTypesLimit >= 0) {
       $set.operationTypesLimit = Math.round(body.operationTypesLimit)
     }

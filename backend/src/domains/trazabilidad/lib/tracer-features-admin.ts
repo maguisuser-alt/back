@@ -5,7 +5,7 @@
  * `GET /trazabilidad/api/settings/features` y el puente, así que las dos vistas no pueden divergir.
  */
 import {
-  FEATURE_KEYS, DEFAULT_OPERATION_TYPES_LIMIT, TURNOS_API_URL, readAllowed, type FeatureKey,
+  FEATURE_KEYS, DEFAULT_OPERATION_TYPES_LIMIT, TURNOS_API_URL, INHERITING_KEYS, FEATURE_PARENT, readAllowed, type FeatureKey,
 } from './features.js'
 import { applyFeaturesUpdate, mongoFeaturesStore, SETTINGS_COLLECTION, type ApplyDeps, type FeaturesStore } from './features-update.js'
 import { connectToMongo } from './mongodb.js'
@@ -16,7 +16,7 @@ export const ADMIN_TRACER_KEYS = [
   'addProduct', 'selectImage', 'pasteImage',
   'activityLog', 'registrarActividad',
   'whatsappUnified', 'whatsappAudio', 'whatsappDocument', 'sendEmail',
-  'sheetsEnabled',
+  'sheetsEnabled', 'dataImport', 'dataExport',
   'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation',
 ] as const satisfies readonly FeatureKey[]
 export type AdminTracerKey = typeof ADMIN_TRACER_KEYS[number]
@@ -44,7 +44,16 @@ export type FeatureView = {
 export function buildFeatureView(doc: Doc | null): FeatureView {
   const allowed = readAllowed(doc)
   const effective = {} as Record<FeatureKey, boolean>
-  for (const k of FEATURE_KEYS) effective[k] = allowed[k] === true && doc?.[k] !== false
+  for (const k of FEATURE_KEYS) {
+    if (INHERITING_KEYS.includes(k)) {
+      // Valor propio de la empresa si existe; si no, el de su padre (sheetsEnabled): sin migración.
+      const own = doc?.[k]
+      const parentOn = doc?.[FEATURE_PARENT[k] as FeatureKey] !== false
+      effective[k] = allowed[k] === true && (typeof own === 'boolean' ? own : parentOn)
+    } else {
+      effective[k] = allowed[k] === true && doc?.[k] !== false
+    }
+  }
   return {
     allowed,
     effective,

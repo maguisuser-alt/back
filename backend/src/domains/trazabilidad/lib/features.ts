@@ -16,6 +16,8 @@ export const FEATURE_KEYS = [
   'locationsEnabled',
   // Marca de agua en fotos.
   'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation',
+  // Documentos (hijas de sheetsEnabled): subir a la base de datos y descargar/enviar documentos.
+  'dataImport', 'dataExport',
 ] as const
 export type FeatureKey = typeof FEATURE_KEYS[number]
 
@@ -39,11 +41,38 @@ export const DEFAULT_ON_KEYS: readonly FeatureKey[] = [
   'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation',
 ]
 
+/** Función padre de cada función hija: un hijo solo está disponible si su padre lo está. */
+export const FEATURE_PARENT: Readonly<Partial<Record<FeatureKey, FeatureKey>>> = {
+  watermarkDate: 'watermark', watermarkTime: 'watermark', watermarkLocation: 'watermark',
+  whatsappAudio: 'whatsappUnified', whatsappCatalog: 'whatsappUnified', whatsappDocument: 'whatsappUnified',
+  dataImport: 'sheetsEnabled', dataExport: 'sheetsEnabled',
+}
+
+/**
+ * Claves que toman el valor de su padre mientras no tengan valor propio (sin migración: las empresas existentes
+ * conservan lo que tenían con sheetsEnabled).
+ */
+export const INHERITING_KEYS: readonly FeatureKey[] = ['dataImport', 'dataExport']
+
+/** Apaga los hijos cuyo padre está apagado (en cascada, de arriba hacia abajo). No muta la entrada. */
+export function cascadeParents(values: Record<FeatureKey, boolean>): Record<FeatureKey, boolean> {
+  const out = { ...values }
+  for (const k of FEATURE_KEYS) {
+    const parent = FEATURE_PARENT[k]
+    if (parent && out[parent] !== true) out[k] = false
+  }
+  return out
+}
+
 export function readAllowed(doc: Record<string, unknown> | null): Record<FeatureKey, boolean> {
   const stored = (doc?.allowedFeatures ?? null) as Record<string, unknown> | null
   const out = {} as Record<FeatureKey, boolean>
   for (const k of FEATURE_KEYS) {
-    if (DEFAULT_ON_KEYS.includes(k)) {
+    if (INHERITING_KEYS.includes(k)) {
+      // Sin valor propio en allowedFeatures: hereda lo permitido del padre (sheetsEnabled).
+      const own = stored ? stored[k] : undefined
+      out[k] = typeof own === 'boolean' ? own : out[FEATURE_PARENT[k] as FeatureKey] === true
+    } else if (DEFAULT_ON_KEYS.includes(k)) {
       // default-on: true salvo que esté explícitamente en false.
       out[k] = stored ? stored[k] !== false : true
     } else {

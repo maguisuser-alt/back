@@ -2,16 +2,20 @@
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import type { DatabaseSchema, Position, User } from '../types.js'
-import { assignableCatalog, positionAuditChanges, validatePositionAccess } from './position-access.ts'
+import { assignableCatalog, baseModulesFor, controlledModulesFor, effectiveEnabledModules, positionAuditChanges, validatePositionAccess } from './position-access.ts'
 import { productAccess } from './access-overrides.ts'
-import { resolveAllowedModules, resolvePermissionLevels } from './access.ts'
+import { getDefaultModulesByType, resolveAllowedModules, resolvePermissionLevels } from './access.ts'
 import { __setKlockUserLoaderForTests, getKlockProductAccess, invalidateAllKlockAccess } from './klock-access.ts'
 
 const EN = ['dashboard', 'turnos-fijos', 'informes', 'trazabilidad', 'academia', 'whatsapp-turnos', 'configuracion'] as never
 
 test('catálogo: filtra por enabledModules y tipo, sin campo interno', () => {
   const cat = assignableCatalog('empresa', EN)
-  assert.deepEqual(cat.map((e) => e.module).sort(), ['academia', 'configuracion', 'dashboard', 'informes', 'trazabilidad', 'turnos-fijos', 'whatsapp-turnos'])
+  const mods = cat.map((e) => e.module)
+  // Controlados por interruptor: solo los encendidos. Base: siempre.
+  for (const m of ['academia', 'informes', 'trazabilidad', 'turnos-fijos', 'whatsapp-turnos']) assert.ok(mods.includes(m as never), m)
+  for (const m of ['facturacion', 'geolocalizacion', 'biometria-facial', 'turnos-rotativos', 'horas-extras-recargos']) assert.ok(!mods.includes(m as never), m)
+  for (const m of ['dashboard', 'configuracion', 'permisos-ausencias', 'teletrabajo', 'crear-cargos']) assert.ok(mods.includes(m as never), m)
   assert.ok(!assignableCatalog('academia', ['turnos-fijos', 'dashboard'] as never).some((e) => e.module === 'turnos-fijos'))
   assert.ok(assignableCatalog('empresa', undefined).length > 0)
 })
@@ -127,4 +131,16 @@ test('getKlockProductAccess: cargo explícito deniega, caché de 15 s, invalidat
 test('getKlockProductAccess: kill switch apaga también el cargo explícito', async () => {
   process.env.KLOCK_ACCESS_ENFORCEMENT = 'false'
   assert.deepEqual(await getKlockProductAccess('u1', 'trazabilidad'), { enforced: false })
+})
+
+test('catálogo: un módulo controlado apagado en el panel no sale aunque sea de la empresa por defecto; base siempre sale', () => {
+  const sinNada = assignableCatalog('empresa', [] as never).map((e) => e.module)
+  assert.ok(!sinNada.includes('turnos-fijos') && !sinNada.includes('trazabilidad'))
+  assert.ok(sinNada.includes('dashboard') && sinNada.includes('configuracion'))
+  // academia (módulo controlado) no existe en el tipo empresa si no se enciende; en academia sí cuando está encendido.
+  assert.ok(assignableCatalog('academia', ['academia'] as never).some((e) => e.module === 'academia'))
+  assert.deepEqual(effectiveEnabledModules('empresa', undefined), getDefaultModulesByType('empresa'))
+  assert.deepEqual(effectiveEnabledModules('empresa', ['informes'] as never), ['informes'])
+  assert.ok(!baseModulesFor('empresa').includes('informes' as never))
+  assert.ok(controlledModulesFor('empresa').every((m) => m !== 'academia'))
 })

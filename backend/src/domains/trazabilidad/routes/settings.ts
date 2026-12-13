@@ -476,6 +476,8 @@ settingsRouter.get('/features', async (req, res) => {
       watermarkDate: eff('watermarkDate'),
       watermarkTime: eff('watermarkTime'),
       watermarkLocation: eff('watermarkLocation'),
+      dataImport: eff('dataImport'),
+      dataExport: eff('dataExport'),
       operationTypesLimit: opLimit,
       // true = los valores de arriba ya incluyen lo definido en el cargo del usuario.
       perUser,

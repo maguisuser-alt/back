@@ -8,7 +8,7 @@
 import { getKlockTracerFeatures } from '../../turnos/lib/klock-access.js'
 import { applyPositionFeatures, readPositionFeatures } from './tracer-feature-catalog.js'
 import type { AdminTracerKey } from './tracer-features-admin.js'
-import type { FeatureKey } from './features.js'
+import { cascadeParents, type FeatureKey } from './features.js'
 
 type SessionLike = { verified?: boolean; uid?: string; role?: string } | undefined | null
 
@@ -29,6 +29,7 @@ export async function effectiveForSession(
   load?: (uid: string) => Promise<Record<string, boolean> | null>,
 ): Promise<{ effective: Record<FeatureKey, boolean>; perUser: boolean }> {
   const cargo = await sessionPositionFeatures(session, load)
-  if (!cargo) return { effective, perUser: false }
+  // Hijos con padre apagado quedan apagados también sin cargo (vista efectiva coherente con el panel root).
+  if (!cargo) return { effective: cascadeParents(effective), perUser: false }
   return { effective: applyPositionFeatures(effective, allowed, cargo), perUser: true }
 }
