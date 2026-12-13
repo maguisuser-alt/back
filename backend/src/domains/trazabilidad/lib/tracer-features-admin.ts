@@ -16,7 +16,7 @@ export const ADMIN_TRACER_KEYS = [
   'addProduct', 'selectImage', 'pasteImage',
   'activityLog', 'registrarActividad',
   'whatsappUnified', 'whatsappAudio', 'whatsappDocument', 'sendEmail',
-  'sheetsEnabled', 'dataImport', 'dataExport',
+  'sheetsEnabled', 'dataImport', 'dataExport', 'dataWhatsapp',
   'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation',
 ] as const satisfies readonly FeatureKey[]
 export type AdminTracerKey = typeof ADMIN_TRACER_KEYS[number]

@@ -157,8 +157,8 @@ test('http: 401 sin sesión; 400/413/415 de validación', async () => {
   })
 })
 
-test('http: 403 FEATURE_DISABLED por whatsappDocument y por dataExport (con details.feature)', async () => {
-  for (const off of ['whatsappDocument', 'dataExport']) {
+test('http: 403 FEATURE_DISABLED por dataWhatsapp y por dataExport (con details.feature)', async () => {
+  for (const off of ['dataWhatsapp', 'dataExport']) {
     await withApp({ featureEnabled: async (_r, _c, f) => f !== off }, async (call, ctx) => {
       const r = await call(op, okBody())
       assert.equal(r.status, 403)

@@ -328,6 +328,7 @@ rootRouter.patch('/companies/:companyId/modules', async (request, response) => {
       locationsEnabled?: boolean
       dataImport?: boolean
       dataExport?: boolean
+      dataWhatsapp?: boolean
       watermark?: boolean
       watermarkDate?: boolean
       watermarkTime?: boolean

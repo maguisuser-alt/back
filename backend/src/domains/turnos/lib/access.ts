@@ -4,6 +4,27 @@ import { defaultPermissionsByRole } from '../types.js'
 import { readDatabase } from './database.js'
 import { applyOverridesToLevels, applyOverridesToModules, hasOverrides } from './access-overrides.js'
 
+/**
+ * Módulos que el panel root controla con un interruptor por empresa (los demás son "base" y siempre están
+ * disponibles). Debe coincidir con `assignableFeatures` del panel (Asignacion-register/src/lib/access.ts).
+ */
+export const PANEL_CONTROLLED_MODULES: readonly AccessModule[] = [
+  'trazabilidad', 'academia', 'whatsapp-turnos', 'turnos-fijos', 'turnos-rotativos', 'horas-extras-recargos',
+  'geolocalizacion', 'biometria-facial', 'facturacion', 'informes',
+]
+
+/** Controlados por interruptor que aplican al tipo de empresa (`academia` solo en tipo academia). */
+export function controlledModulesFor(tipo: CompanyType): AccessModule[] {
+  return PANEL_CONTROLLED_MODULES.filter((m) => m !== 'academia' || tipo === 'academia')
+}
+
+/** Módulos base del tipo: los que recibe el admin por defecto y el panel no controla ("Incluido siempre"). */
+export function baseModulesFor(tipo: CompanyType): AccessModule[] {
+  const controlled = new Set<string>(PANEL_CONTROLLED_MODULES)
+  return defaultPermissionsByRole.admin[tipo].filter((m) => !controlled.has(m))
+}
+
+
 // ── Módulos por defecto según tipo de gestión ──────────────────────────
 
 export const empresaModules: AccessModule[] = [
@@ -110,8 +131,10 @@ export function resolveBaseAllowedModules(db: DatabaseSchema, user: User): Acces
     : undefined
 
   if (position?.permissions?.length) {
-    // Intersección: solo permisos del cargo que la empresa tiene habilitados
-    const posResolved = position.permissions.filter((m) => companyModules.includes(m))
+    // Intersección: solo permisos del cargo que la empresa tiene habilitados. Un cargo del editor nuevo
+    // (accessExplicit) también recibe los módulos base, que el panel muestra como "Incluido siempre".
+    const available = position.accessExplicit === true ? [...new Set([...companyModules, ...baseModulesFor(companyType)])] : companyModules
+    const posResolved = position.permissions.filter((m) => available.includes(m))
 
     // Módulos globales: siempre incluidos si la empresa los tiene.
     // Cargo explícito (ADR 0014): lo que el cargo no trae queda fuera, también trazabilidad.
