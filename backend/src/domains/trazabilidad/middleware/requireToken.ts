@@ -59,7 +59,10 @@ export function requireToken(req: Request, res: Response, next: NextFunction): v
       res.status(401).json({ message: 'No autorizado. Token inválido o ausente.', code: 'TOKEN_INVALID' })
       return
     }
-    req.session = { sessionId: s.sessionId, companyId: s.companyId, user: s.user, role: s.role, verified: s.verified === true }
+    req.session = {
+      sessionId: s.sessionId, companyId: s.companyId, user: s.user, role: s.role, verified: s.verified === true,
+      ...(s.uid ? { uid: s.uid } : {}), ...(s.lvl ? { lvl: s.lvl } : {}),
+    }
     next()
     return
   }
