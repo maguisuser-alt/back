@@ -45,7 +45,7 @@ export const mongoUserAccessStore: UserAccessStore = {
     const { getUsersCollection } = await import('../lib/mongodb.js')
     const col = await getUsersCollection()
     const filter: Record<string, unknown> = { id: userId, companyId }
-    if (expectedVersion === 0) filter.accessOverrides = { $exists: false }
+    if (expectedVersion === 0) filter.accessOverrides = null // ausente o null (el cliente guarda null por undefined)
     else filter['accessOverrides.version'] = expectedVersion
     // Solo se toca accessOverrides: no se reescribe el usuario completo.
     const update = next ? { $set: { accessOverrides: next } } : { $unset: { accessOverrides: '' } }
