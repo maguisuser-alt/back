@@ -43,26 +43,47 @@ export function buildMongoFilter(f: CasFilter): Document {
   }
   if (f.reminderDue) {
     q['request.reminderAt'] = { $lte: f.reminderDue.nowIso }
-    q['request.reminderSentAt'] = { $exists: false }
+    q['request.reminderSentAt'] = null // ausente o null
   }
   if (and.length) q.$and = and
   return q
 }
 
+/** Quita claves con valor undefined (el cliente de Mongo las guardaría como null). Conserva Date y demás. */
+export function stripUndefined<T>(v: T): T {
+  if (Array.isArray(v)) return v.map((x) => stripUndefined(x)) as unknown as T
+  if (v && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype) {
+    const out: Record<string, unknown> = {}
+    for (const [k, x] of Object.entries(v)) if (x !== undefined) out[k] = stripUndefined(x)
+    return out as T
+  }
+  return v
+}
+
 export function buildMongoPipeline(patch: RequestPatch): Document[] {
   const setStage: Document = {}
-  for (const [k, v] of Object.entries(patch.set ?? {})) setStage[k] = { $literal: v }
-  if (patch.pushEvent) {
+  const unsetKeys = [...(patch.unset ?? [])]
+  for (const [k, v] of Object.entries(patch.set ?? {})) {
+    // Un valor undefined equivale a quitar el campo (en memoria se descarta; en Mongo sería null).
+    if (v === undefined) unsetKeys.push(k)
+    else setStage[k] = { $literal: stripUndefined(v) }
+  }
+  const fullRequest = (patch.set ?? {}).request as { events?: unknown[] } | undefined
+  if (patch.pushEvent && fullRequest && setStage.request) {
+    // Mongo no admite escribir 'request' y 'request.events' a la vez: el evento se añade al objeto completo.
+    const events = [...(fullRequest.events ?? []), patch.pushEvent].slice(-MAX_EVENTS)
+    setStage.request = { $literal: stripUndefined({ ...fullRequest, events }) }
+  } else if (patch.pushEvent) {
     setStage['request.events'] = {
-      $slice: [{ $concatArrays: [{ $ifNull: ['$request.events', []] }, [{ $literal: patch.pushEvent }]] }, -MAX_EVENTS],
+      $slice: [{ $concatArrays: [{ $ifNull: ['$request.events', []] }, [{ $literal: stripUndefined(patch.pushEvent) }]] }, -MAX_EVENTS],
     }
   }
   if (patch.pushNovedad) {
-    setStage.novedades = { $concatArrays: [{ $ifNull: ['$novedades', []] }, [{ $literal: patch.pushNovedad }]] }
+    setStage.novedades = { $concatArrays: [{ $ifNull: ['$novedades', []] }, [{ $literal: stripUndefined(patch.pushNovedad) }]] }
   }
   const stages: Document[] = []
   if (Object.keys(setStage).length) stages.push({ $set: setStage })
-  if (patch.unset?.length) stages.push({ $unset: patch.unset })
+  if (unsetKeys.length) stages.push({ $unset: unsetKeys })
   return stages
 }
 
