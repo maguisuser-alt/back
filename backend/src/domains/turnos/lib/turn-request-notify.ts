@@ -84,6 +84,10 @@ export const turnHorario = (t: Pick<Turn, 'hora' | 'horaFin'>) => (t.horaFin ? `
  * `link` es alias de `respuesta` (plantillas de empresa escritas con {link}); fecha y nombre van con el mismo
  * formato que el correo (fecha legible y primer nombre).
  */
+const limiteIso = (turn: Turn): string | undefined =>
+  (turn.request && turn.request.status !== 'cancelada' ? turn.request.expiresAt : undefined)
+  ?? (turn.confirmMinutesBefore ? turn.confirmedDeadline : undefined)
+
 export function buildTurnTemplateVars(turn: Turn, ctx: RequestContext, respuestaUrl?: string) {
   const loc = ctx.location
   const mapa = loc?.latitud && loc?.longitud ? `https://maps.google.com/?q=${loc.latitud},${loc.longitud}` : (loc?.direccion ?? '')
@@ -96,7 +100,8 @@ export function buildTurnTemplateVars(turn: Turn, ctx: RequestContext, respuesta
     mapa,
     link: respuestaUrl ?? '',
     respuesta: respuestaUrl ?? '',
-    limite: turn.request?.expiresAt ? formatDeadline(turn.request.expiresAt, ctx.company.timezone) : '',
+    // Hora límite: la de la citación; antes de enviarla (vista previa), la del turno si la exige.
+    limite: limiteIso(turn) ? formatDeadline(limiteIso(turn)!, ctx.company.timezone) : '',
   }
 }
 
