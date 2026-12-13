@@ -617,6 +617,8 @@ export type Position = {
   accessExplicit?: boolean
   accessUpdatedAt?: string
   accessUpdatedBy?: string
+  /** Funciones de Tracer por cargo (ADR 0015). Solo claves ADMIN_TRACER_KEYS; ausente/null = lo de la empresa. */
+  tracerFeatures?: Record<string, boolean>
   valorHora?: number
   activa: boolean
   createdAt: string
