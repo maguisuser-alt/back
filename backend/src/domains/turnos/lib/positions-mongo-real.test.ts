@@ -107,7 +107,7 @@ test('un documento viejo se edita sin que aparezcan nulls: los campos nuevos no 
 
 test('catálogo con empresa real: filtra por enabledModules; otra empresa no ve los de la primera', { skip }, async () => {
   const j = (await (await api('/modules-catalog')).json()) as any
-  assert.deepEqual(j.modules.map((m: any) => m.module).sort(), ['academia', 'dashboard', 'informes', 'trazabilidad', 'turnos-fijos'])
+  assert.deepEqual(j.modules.map((m: any) => m.module).sort(), ['academia', 'configuracion', 'crear-cargos', 'crear-ubicaciones', 'dashboard', 'editar-empleados', 'editar-turnos', 'eliminar-empleados', 'eliminar-turnos', 'informes', 'invitar-empleados', 'permisos-ausencias', 'teletrabajo', 'trazabilidad', 'turnos-fijos'])
   const r2 = await api('/modules-catalog', 'GET', undefined, signToken({ userId: 'admin2', companyId: 'c2', role: 'admin' } as never))
-  assert.deepEqual(((await r2.json()) as any).modules.map((m: any) => m.module), ['dashboard'])
+  assert.deepEqual(((await r2.json()) as any).modules.map((m: any) => m.module).sort(), ['configuracion', 'crear-cargos', 'crear-ubicaciones', 'dashboard', 'editar-empleados', 'editar-turnos', 'eliminar-empleados', 'eliminar-turnos', 'invitar-empleados', 'permisos-ausencias', 'teletrabajo'])
 })
