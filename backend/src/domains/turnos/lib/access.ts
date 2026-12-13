@@ -113,8 +113,9 @@ export function resolveBaseAllowedModules(db: DatabaseSchema, user: User): Acces
     // Intersección: solo permisos del cargo que la empresa tiene habilitados
     const posResolved = position.permissions.filter((m) => companyModules.includes(m))
 
-    // Módulos globales: siempre incluidos si la empresa los tiene
-    const globalModules: AccessModule[] = ['trazabilidad']
+    // Módulos globales: siempre incluidos si la empresa los tiene.
+    // Cargo explícito (ADR 0014): lo que el cargo no trae queda fuera, también trazabilidad.
+    const globalModules: AccessModule[] = position.accessExplicit === true ? [] : ['trazabilidad']
     for (const gm of globalModules) {
       if (companyModules.includes(gm) && !posResolved.includes(gm)) {
         posResolved.push(gm)
@@ -176,6 +177,8 @@ export function resolveBasePermissionLevels(db: DatabaseSchema, user: User, modu
   for (const m of modules) {
     if (position?.permissionLevels?.[m]) {
       levels[m] = position.permissionLevels[m] as PermissionLevel
+    } else if (position?.accessExplicit === true && (m === 'trazabilidad' || m === 'academia')) {
+      levels[m] = 'edit' // igual que el valor por defecto de los productos externos
     } else {
       // Defaults por rol:
       // - configuracion: solo admin tiene full

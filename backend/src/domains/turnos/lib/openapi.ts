@@ -468,6 +468,17 @@ export const openApiDocument = {
         },
       },
     },
+    '/api/positions/modules-catalog': {
+      get: {
+        tags: ['Positions'],
+        summary: 'Módulos asignables a un cargo (filtrados por enabledModules). Admin o crear-cargos. 404 en servidores sin ADR 0014.',
+        security: [{ bearerAuth: [] }],
+        responses: {
+          '200': { description: '{ tipo, levels, modules: [{ module, label, description, group, defaultLevel }] }' },
+          '403': { description: '{ code: FORBIDDEN, message, details }' },
+        },
+      },
+    },
     '/api/positions': {
       get: {
         tags: ['Positions'],

@@ -98,7 +98,7 @@ export const defaultTracerBridge: TracerBridge = {
   apply: (companyId, patch, emailTo) => applyAdminFeatures(companyId, patch, emailTo),
 }
 
-const AUDIT_AREAS: readonly ConfigAuditArea[] = ['settings', 'branding', 'logo', 'tracer-features', 'root-tracer']
+const AUDIT_AREAS: readonly ConfigAuditArea[] = ['settings', 'branding', 'logo', 'tracer-features', 'root-tracer', 'positions']
 
 type Ctx = { companyId: string; company: Company; userId: string; actorName?: string }
 

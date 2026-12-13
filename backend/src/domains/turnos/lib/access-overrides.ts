@@ -119,20 +119,36 @@ export function ignoredGrants(overrides: AccessOverrides | null | undefined, com
 
 export type ProductAccess = { enforced: false } | { enforced: true; allowed: false } | { enforced: true; allowed: true; level: 'view' | 'edit' | 'full' }
 
+/** Permisos del cargo que se hacen cumplir (solo si `Position.accessExplicit === true`). */
+export type PositionAccessSlice = { permissions?: AccessModule[]; permissionLevels?: Record<string, PermissionLevel> }
+
 /**
  * Acceso a un producto externo (Tracer = 'trazabilidad', Horarios = 'academia').
- * Solo se exige lo EXPLÍCITO (ADR 0007): sin override para ese módulo, no se exige nada.
+ * Prioridad (ADR 0007 + 0014):
+ *  1. Admin: nada se exige.
+ *  2. Override del usuario para ESE módulo (deny o nivel): gana siempre.
+ *  3. Cargo explícito (`positionAccess`): ausente → denegado; nivel del cargo (por defecto 'edit').
+ *     Un `grant` del usuario rescata el módulo aunque el cargo no lo incluya.
+ *  4. Sin nada explícito: no se exige nada (comportamiento histórico).
  */
 export function productAccess(
-  user: Pick<User, 'role' | 'accessOverrides'>,
+  user: Pick<User, 'role' | 'accessOverrides'> & { positionAccess?: PositionAccessSlice },
   module: 'trazabilidad' | 'academia',
 ): ProductAccess {
+  if (user.role === 'admin') return { enforced: false }
   const o = user.accessOverrides
-  if (user.role === 'admin' || !o) return { enforced: false }
-  const denied = (o.deny ?? []).includes(module)
-  const level = o.levels?.[module]
-  if (!denied && level === undefined) return { enforced: false }
-  if (denied || level === 'none') return { enforced: true, allowed: false }
-  // `grant` o un nivel explícito válido: permitido con ese nivel (por defecto 'edit').
-  return { enforced: true, allowed: true, level: level === 'view' || level === 'full' ? level : 'edit' }
+  const denied = (o?.deny ?? []).includes(module)
+  const level = o?.levels?.[module]
+  if (denied || level !== undefined) {
+    if (denied || level === 'none') return { enforced: true, allowed: false }
+    // Un nivel explícito válido: permitido con ese nivel (por defecto 'edit').
+    return { enforced: true, allowed: true, level: level === 'view' || level === 'full' ? level : 'edit' }
+  }
+  const pa = user.positionAccess
+  if (!pa) return { enforced: false }
+  const posLevel = pa.permissionLevels?.[module]
+  const asLevel = (l: unknown): 'view' | 'edit' | 'full' => (l === 'view' || l === 'full' ? l : 'edit')
+  if ((o?.grant ?? []).includes(module)) return { enforced: true, allowed: true, level: asLevel(posLevel) }
+  if (!(pa.permissions ?? []).includes(module) || posLevel === 'none') return { enforced: true, allowed: false }
+  return { enforced: true, allowed: true, level: asLevel(posLevel) }
 }
