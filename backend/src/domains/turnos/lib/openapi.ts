@@ -79,9 +79,12 @@ export const openApiDocument = {
       },
       LocationRequest: {
         type: 'object',
-        required: ['nombre', 'direccion', 'googleMapsUrl'],
+        description: 'Ubicación: latitud/longitud elegidas en el mapa, o googleMapsUrl (se extraen las coordenadas).',
+        required: ['nombre'],
         properties: {
           nombre: { type: 'string', example: 'Sede Norte' },
+          latitud: { type: 'number', example: 4.710989 },
+          longitud: { type: 'number', example: -74.072092 },
           direccion: { type: 'string', example: 'Calle 100 # 15-20' },
           googleMapsUrl: {
             type: 'string',
