@@ -33,7 +33,8 @@ const META: Record<AdminTracerKey, Omit<TracerFeatureCatalogEntry, 'key' | 'defa
   watermarkLocation: { label: 'Lugar en la marca de agua', description: 'Incluye el lugar.', group: 'Fotos', parent: 'watermark' },
   // Envío de registros: qué cargos pueden mandar un registro (fotos y datos) por WhatsApp o por correo.
   sendWhatsapp: { label: 'Enviar registros por WhatsApp', description: 'Enviar el registro (datos y fotos) a chats de WhatsApp desde el detalle y al terminar.', group: 'Envío de registros' },
-  sendEmail: { label: 'Enviar registros por correo', description: 'Envío manual y automático de registros por correo.', group: 'Envío de registros' },
+  sendCorreo: { label: 'Enviar registros por correo', description: 'Botón "Correo" para enviar el registro (datos y fotos) por correo electrónico.', group: 'Envío de registros' },
+  sendEmail: { label: 'Envío automático por correo', description: 'Al terminar un registro se envía solo al correo de la empresa.', group: 'Envíos automáticos' },
   activityLog: { label: 'Registro de actividad', description: 'Ver el historial de actividad.', group: 'Actividad' },
   registrarActividad: { label: 'Registrar actividad', description: 'Registrar actividades desde la app.', group: 'Actividad' },
   whatsappUnified: { label: 'WhatsApp unificado', description: 'Vínculo con WhatsApp de turnos.', group: 'WhatsApp' },
@@ -51,7 +52,8 @@ export function tracerFeatureCatalog(allowed: Record<FeatureKey, boolean>): Trac
   // Un hijo solo sale si su padre está permitido (el panel root muestra los hijos bajo su padre).
   const visible = cascadeParents(allowed)
   return ADMIN_TRACER_KEYS.filter((k) => visible[k]).map((key) => ({
-    key, ...META[key], defaultValue: DEFAULT_ON_KEYS.includes(key),
+    // sendWhatsapp solo sale si el WhatsApp de la empresa está permitido, y entonces lo hereda encendido.
+    key, ...META[key], defaultValue: DEFAULT_ON_KEYS.includes(key) || key === 'sendWhatsapp',
   }))
 }
 

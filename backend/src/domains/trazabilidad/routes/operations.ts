@@ -1,5 +1,7 @@
 import { Router, type Request } from 'express'
-import { sessionPositionFeatures } from '../lib/user-features.js'
+import { effectiveForSession, sessionPositionFeatures } from '../lib/user-features.js'
+import { buildFeatureView } from '../lib/tracer-features-admin.js'
+import { featureDisabledBody } from '../lib/feature-guard.js'
 import { getOperationsCollection, getProductsCatalogCollection, getMovementsCollection, getDb } from '../lib/mongodb.js'
 import { generateTrackingCode } from '../lib/tracking-code.js'
 import { uploadToDrive, deletePhotoStorage } from '../lib/drive-upload.js'
@@ -2127,13 +2129,17 @@ operationsRouter.post('/:trackingCode/send-email', async (req, res) => {
     const op = await col.findOne({ trackingCode })
     if (!op || !sessionCanAccess(req, op.companyId)) { res.status(404).json({ message: 'Operación no encontrada.' }); return }
 
-    // ADR 0015: el cargo del usuario puede tener el envío por correo apagado.
-    if ((await sessionPositionFeatures(req.session))?.sendEmail === false) {
-      res.status(403).json({ message: 'Tu cargo no tiene habilitado el envío por correo.', code: 'FEATURE_DISABLED' })
-      return
-    }
     const companyId = op.companyId as string | undefined
     const settings = companyId ? await getDb().collection('company_settings').findOne({ companyId }) : null
+    // "Enviar registros por correo" (sendCorreo): el root puede apagarlo para la empresa y el admin por cargo.
+    {
+      const view = buildFeatureView(settings as Record<string, unknown> | null)
+      const { effective } = await effectiveForSession(req.session, view.effective, view.allowed)
+      if (!effective.sendCorreo) {
+        res.status(403).json(featureDisabledBody('sendCorreo', 'Tu cargo no tiene habilitado el envío de registros por correo.'))
+        return
+      }
+    }
     const configuredTo = String((settings?.emailTo as string | undefined) ?? '').trim()
     const requestedTo = typeof toOverride === 'string' ? toOverride.trim() : ''
     // QA-08: el destinatario sale de la configuración de la empresa. Un `to` del
