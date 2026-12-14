@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import { createLocation, deleteLocation, readDatabase, updateLocation } from '../lib/database.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
+import { parseCoords, parseRadius } from '../lib/location-coords.js'
 
 export const locationsRouter = Router()
 
@@ -85,12 +86,23 @@ locationsRouter.get('/', async (request, response) => {
 })
 
 locationsRouter.post('/', requireRole(['admin']), async (request, response) => {
-  const { nombre, direccion, googleMapsUrl, radioTolerancia, descripcion } = request.body ?? {}
+  const { nombre, direccion, googleMapsUrl, radioTolerancia, descripcion, latitud, longitud } = request.body ?? {}
+  // Punto elegido en el mapa (Configuración → Sedes) o, como antes, enlace de Google Maps.
+  const picked = parseCoords(latitud, longitud)
+  if (picked === null) {
+    response.status(400).json({ message: 'La ubicación elegida en el mapa no es válida.', code: 'INVALID_COORDINATES' })
+    return
+  }
+  const radius = parseRadius(radioTolerancia)
+  if (radius === null) {
+    response.status(400).json({ message: 'El radio permitido debe estar entre 10 y 5000 metros.', code: 'INVALID_RADIUS' })
+    return
+  }
 
-  if (!nombre || !googleMapsUrl) {
+  if (!nombre || (!picked && !googleMapsUrl)) {
     response
       .status(400)
-      .json({ message: 'El nombre del punto y la URL de Google Maps son requeridos.' })
+      .json({ message: 'El nombre del punto y su ubicación en el mapa son requeridos.' })
     return
   }
 
@@ -107,7 +119,7 @@ locationsRouter.post('/', requireRole(['admin']), async (request, response) => {
     return
   }
 
-  const coordinates = await extractCoordinatesFromGoogleMapsUrl(String(googleMapsUrl))
+  const coordinates = picked ?? await extractCoordinatesFromGoogleMapsUrl(String(googleMapsUrl))
 
   if (!coordinates) {
     response.status(400).json({
@@ -122,7 +134,7 @@ locationsRouter.post('/', requireRole(['admin']), async (request, response) => {
     direccion: direccion ? String(direccion) : undefined,
     latitud: coordinates.latitud,
     longitud: coordinates.longitud,
-    radioTolerancia: radioTolerancia ? String(radioTolerancia) : undefined,
+    radioTolerancia: radius,
     descripcion: descripcion ? String(descripcion) : undefined,
     createdAt: new Date().toISOString(),
   })
@@ -132,7 +144,17 @@ locationsRouter.post('/', requireRole(['admin']), async (request, response) => {
 
 locationsRouter.patch('/:id', requireRole(['admin']), async (request, response) => {
   const { id } = request.params
-  const { nombre, direccion, googleMapsUrl, radioTolerancia, descripcion } = request.body ?? {}
+  const { nombre, direccion, googleMapsUrl, radioTolerancia, descripcion, latitud: latIn, longitud: lngIn } = request.body ?? {}
+  const picked = parseCoords(latIn, lngIn)
+  if (picked === null) {
+    response.status(400).json({ message: 'La ubicación elegida en el mapa no es válida.', code: 'INVALID_COORDINATES' })
+    return
+  }
+  const radius = parseRadius(radioTolerancia)
+  if (radius === null) {
+    response.status(400).json({ message: 'El radio permitido debe estar entre 10 y 5000 metros.', code: 'INVALID_RADIUS' })
+    return
+  }
 
   const db = await readDatabase()
   const companyId =
@@ -153,7 +175,10 @@ locationsRouter.patch('/:id', requireRole(['admin']), async (request, response) 
   let latitud = existing.latitud
   let longitud = existing.longitud
 
-  if (googleMapsUrl && googleMapsUrl !== existing.direccion) {
+  if (picked) {
+    latitud = picked.latitud
+    longitud = picked.longitud
+  } else if (googleMapsUrl && googleMapsUrl !== existing.direccion) {
     const coordinates = await extractCoordinatesFromGoogleMapsUrl(String(googleMapsUrl))
     if (coordinates) {
       latitud = coordinates.latitud
@@ -167,7 +192,7 @@ locationsRouter.patch('/:id', requireRole(['admin']), async (request, response) 
     direccion: direccion !== undefined ? String(direccion) : existing.direccion,
     latitud,
     longitud,
-    radioTolerancia: radioTolerancia !== undefined ? String(radioTolerancia) : existing.radioTolerancia,
+    radioTolerancia: radioTolerancia !== undefined ? radius : existing.radioTolerancia,
     descripcion: descripcion !== undefined ? String(descripcion) : existing.descripcion,
   })
 
