@@ -18,6 +18,9 @@ export const FEATURE_KEYS = [
   'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation',
   // Documentos (hijas de sheetsEnabled): subir a la base de datos y descargar/enviar documentos.
   'dataImport', 'dataExport', 'dataWhatsapp',
+  // Enviar registros por WhatsApp (hija de whatsappTrazabilidad, la cuenta de WhatsApp de la empresa):
+  // se puede quitar por cargo. Va después de su padre: readAllowed la hereda en orden.
+  'sendWhatsapp',
 ] as const
 export type FeatureKey = typeof FEATURE_KEYS[number]
 
@@ -46,13 +49,14 @@ export const FEATURE_PARENT: Readonly<Partial<Record<FeatureKey, FeatureKey>>> =
   watermarkDate: 'watermark', watermarkTime: 'watermark', watermarkLocation: 'watermark',
   whatsappAudio: 'whatsappUnified', whatsappCatalog: 'whatsappUnified', whatsappDocument: 'whatsappUnified',
   dataImport: 'sheetsEnabled', dataExport: 'sheetsEnabled', dataWhatsapp: 'sheetsEnabled',
+  sendWhatsapp: 'whatsappTrazabilidad',
 }
 
 /**
  * Claves que toman el valor de su padre mientras no tengan valor propio (sin migración: las empresas existentes
  * conservan lo que tenían con sheetsEnabled).
  */
-export const INHERITING_KEYS: readonly FeatureKey[] = ['dataImport', 'dataExport', 'dataWhatsapp']
+export const INHERITING_KEYS: readonly FeatureKey[] = ['dataImport', 'dataExport', 'dataWhatsapp', 'sendWhatsapp']
 
 /** Apaga los hijos cuyo padre está apagado (en cascada, de arriba hacia abajo). No muta la entrada. */
 export function cascadeParents(values: Record<FeatureKey, boolean>): Record<FeatureKey, boolean> {

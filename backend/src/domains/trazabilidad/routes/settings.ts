@@ -4,7 +4,7 @@ import { buildDbSettingsUpdate, sanitizeDbSettings } from '../lib/db-settings-up
 import { DEFAULT_OPERATION_TYPES_LIMIT, TURNOS_API_URL } from '../lib/features.js'
 import { applyFeaturesUpdate } from '../lib/features-update.js'
 import { buildFeatureView } from '../lib/tracer-features-admin.js'
-import { effectiveForSession } from '../lib/user-features.js'
+import { effectiveForSession, sessionPositionFeatures } from '../lib/user-features.js'
 import { isJwtRoot } from '../middleware/requireToken.js'
 
 // Las reglas de escritura de las funciones viven en lib/features-update.ts (ADR 0010); se reexporta para
@@ -479,6 +479,9 @@ settingsRouter.get('/features', async (req, res) => {
       dataImport: eff('dataImport'),
       dataExport: eff('dataExport'),
       dataWhatsapp: eff('dataWhatsapp'),
+      sendWhatsapp: eff('sendWhatsapp'),
+      // Lo que el servidor exige al enviar un registro (el correo solo lo limita el cargo).
+      registroEnvio: { whatsapp: eff('sendWhatsapp'), correo: (await sessionPositionFeatures(req.session))?.sendEmail !== false },
       operationTypesLimit: opLimit,
       // true = los valores de arriba ya incluyen lo definido en el cargo del usuario.
       perUser,

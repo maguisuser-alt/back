@@ -31,7 +31,9 @@ const META: Record<AdminTracerKey, Omit<TracerFeatureCatalogEntry, 'key' | 'defa
   watermarkDate: { label: 'Fecha en la marca de agua', description: 'Incluye la fecha.', group: 'Fotos', parent: 'watermark' },
   watermarkTime: { label: 'Hora en la marca de agua', description: 'Incluye la hora.', group: 'Fotos', parent: 'watermark' },
   watermarkLocation: { label: 'Lugar en la marca de agua', description: 'Incluye el lugar.', group: 'Fotos', parent: 'watermark' },
-  sendEmail: { label: 'Enviar registros por correo', description: 'Envío manual y automático de registros por correo.', group: 'Envíos' },
+  // Envío de registros: qué cargos pueden mandar un registro (fotos y datos) por WhatsApp o por correo.
+  sendWhatsapp: { label: 'Enviar registros por WhatsApp', description: 'Enviar el registro (datos y fotos) a chats de WhatsApp desde el detalle y al terminar.', group: 'Envío de registros' },
+  sendEmail: { label: 'Enviar registros por correo', description: 'Envío manual y automático de registros por correo.', group: 'Envío de registros' },
   activityLog: { label: 'Registro de actividad', description: 'Ver el historial de actividad.', group: 'Actividad' },
   registrarActividad: { label: 'Registrar actividad', description: 'Registrar actividades desde la app.', group: 'Actividad' },
   whatsappUnified: { label: 'WhatsApp unificado', description: 'Vínculo con WhatsApp de turnos.', group: 'WhatsApp' },

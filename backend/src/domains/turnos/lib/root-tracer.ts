@@ -10,7 +10,7 @@
 import type { TracerState } from '../../trazabilidad/lib/tracer-features-admin.js'
 import { FEATURE_KEYS } from '../../trazabilidad/lib/features.js'
 
-export const ROOT_OPTIONAL_BOOLEAN_KEYS = ['locationsEnabled', 'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation', 'dataImport', 'dataExport', 'dataWhatsapp'] as const
+export const ROOT_OPTIONAL_BOOLEAN_KEYS = ['locationsEnabled', 'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation', 'dataImport', 'dataExport', 'dataWhatsapp', 'sendWhatsapp'] as const
 
 type Raw = Record<string, unknown>
 
