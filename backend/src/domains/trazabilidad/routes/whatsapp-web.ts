@@ -28,6 +28,15 @@ import { routeLine, totalsLine, type SummaryOp } from '../lib/operation-summary.
 import { buildHeader, groupGeneralItems, productCaption, typeLabel, type Shortfall } from '../lib/wa-message.js'
 import { captureResponse, createJobStore, type SendJob } from '../lib/send-jobs.js'
 import { getInternalServiceKey } from '../../../core/config.js'
+import { sessionPositionFeatures } from '../lib/user-features.js'
+import { featureDisabledBody } from '../lib/feature-guard.js'
+
+/** Enviar registros por WhatsApp se puede quitar por cargo (ADR 0015): 403 si el cargo del usuario lo tiene apagado. */
+async function denyRegistroWhatsapp(req: import('express').Request, res: import('express').Response): Promise<boolean> {
+  if ((await sessionPositionFeatures(req.session))?.sendWhatsapp !== false) return false
+  res.status(403).json(featureDisabledBody('sendWhatsapp', 'Tu cargo no tiene habilitado el envío de registros por WhatsApp.'))
+  return true
+}
 
 export const whatsappWebRouter = Router()
 
@@ -548,6 +557,7 @@ whatsappWebRouter.post('/send-operation', async (req, res) => {
   const { trackingCode, to: toOverride, headerFields, headerOnly } = req.body ?? {}
   const userId = reqUserId(req)
   if (!trackingCode) { res.status(400).json({ message: 'trackingCode es requerido.' }); return }
+  if (await denyRegistroWhatsapp(req, res)) return
   // Campos de cabecera a incluir en el mensaje de encabezado. Si no se envía,
   // se incluyen todos (compatibilidad). Valores: 'tipo','placa','operador','ruta','fecha','totales'.
   const hf: string[] | null = Array.isArray(headerFields) ? headerFields.map(String) : null
@@ -877,6 +887,7 @@ whatsappWebRouter.post('/send-product', async (req, res) => {
   const { trackingCode, productCode, to: toOverride } = req.body ?? {}
   const userId = reqUserId(req)
   if (!trackingCode || !productCode) { res.status(400).json({ message: 'trackingCode y productCode son requeridos.' }); return }
+  if (await denyRegistroWhatsapp(req, res)) return
 
   try {
     const { getOperationsCollection, getDb } = await import('../lib/mongodb.js')
@@ -973,6 +984,7 @@ whatsappWebRouter.post('/send-photo-group', async (req, res) => {
   if (!trackingCode || !Array.isArray(photoIndices) || photoIndices.length === 0) {
     res.status(400).json({ message: 'trackingCode y photoIndices (array) son requeridos.' }); return
   }
+  if (await denyRegistroWhatsapp(req, res)) return
 
   try {
     const { getOperationsCollection, getDb } = await import('../lib/mongodb.js')
@@ -1051,6 +1063,7 @@ whatsappWebRouter.post('/send-photo', async (req, res) => {
   if (!trackingCode || photoIndex === undefined || photoIndex === null) {
     res.status(400).json({ message: 'trackingCode y photoIndex son requeridos.' }); return
   }
+  if (await denyRegistroWhatsapp(req, res)) return
   const idx = Number(photoIndex)
   if (!Number.isFinite(idx) || idx < 0) {
     res.status(400).json({ message: 'photoIndex debe ser un número entero no negativo.' }); return
