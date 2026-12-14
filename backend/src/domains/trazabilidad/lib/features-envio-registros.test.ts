@@ -12,10 +12,15 @@ const op = { verified: true, uid: 'u1', role: 'operativo' }
 test('catálogo: "Envío de registros" con WhatsApp y correo; WhatsApp solo si el root activó el WhatsApp de la empresa', () => {
   const cat = tracerFeatureCatalog(allowedWith({ whatsappTrazabilidad: true, sendEmail: true }))
   const wa = cat.find((e) => e.key === 'sendWhatsapp')!
-  const mail = cat.find((e) => e.key === 'sendEmail')!
+  const mail = cat.find((e) => e.key === 'sendCorreo')!
   assert.equal(wa.group, 'Envío de registros')
   assert.equal(mail.group, 'Envío de registros')
   assert.equal(wa.label, 'Enviar registros por WhatsApp')
+  assert.equal(mail.label, 'Enviar registros por correo')
+  // Un cargo sin configurar empieza con los dos activados (como la empresa)
+  assert.equal(wa.defaultValue, true); assert.equal(mail.defaultValue, true)
+  // El envío automático es otra opción, en otro grupo
+  assert.equal(cat.find((e) => e.key === 'sendEmail')!.group, 'Envíos automáticos')
   // Sin WhatsApp de la empresa no se ofrece en el cargo
   assert.ok(!tracerFeatureCatalog(allowedWith({ sendEmail: true })).some((e) => e.key === 'sendWhatsapp'))
   // whatsappTrazabilidad sigue siendo solo del root
@@ -58,4 +63,23 @@ test('por usuario: el cargo apaga el envío de registros por WhatsApp', async ()
   assert.equal(r.effective.whatsappTrazabilidad, true)
   const admin = await effectiveForSession({ ...op, role: 'admin' }, view.effective, view.allowed, async () => ({ sendWhatsapp: false }))
   assert.equal(admin.effective.sendWhatsapp, true)
+})
+
+test('sendCorreo: encendido por defecto, el root lo puede apagar y el cargo también', () => {
+  // Sin configurar: permitido y en el catálogo del cargo (por defecto activado)
+  assert.equal(readAllowed(null).sendCorreo, true)
+  const entry = tracerFeatureCatalog(readAllowed(null)).find((e) => e.key === 'sendCorreo')!
+  assert.equal(entry.defaultValue, true)
+  // Root lo apaga: no sale en el cargo ni es efectivo
+  const off = allowedWith({ sendCorreo: false })
+  assert.equal(off.sendCorreo, false)
+  assert.ok(!tracerFeatureCatalog(off).some((e) => e.key === 'sendCorreo'))
+  assert.equal(validateTracerFeatures({ sendCorreo: true }, off).ok, false)
+  // Cargo lo apaga
+  const view = buildFeatureView({ allowedFeatures: {} })
+  assert.equal(view.effective.sendCorreo, true)
+  assert.equal(applyPositionFeatures(view.effective, view.allowed, { sendCorreo: false }).sendCorreo, false)
+  // WhatsApp y correo son independientes
+  const both = applyPositionFeatures(buildFeatureView({ allowedFeatures: { whatsappTrazabilidad: true } }).effective, allowedWith({ whatsappTrazabilidad: true }), { sendWhatsapp: false, sendCorreo: true })
+  assert.equal(both.sendWhatsapp, false); assert.equal(both.sendCorreo, true)
 })

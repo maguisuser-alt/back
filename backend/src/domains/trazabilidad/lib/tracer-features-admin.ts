@@ -15,7 +15,7 @@ export const ADMIN_TRACER_KEYS = [
   'scannerEnabled', 'markerEditor', 'whatsappCatalog',
   'addProduct', 'selectImage', 'pasteImage',
   'activityLog', 'registrarActividad',
-  'whatsappUnified', 'whatsappAudio', 'whatsappDocument', 'sendWhatsapp', 'sendEmail',
+  'whatsappUnified', 'whatsappAudio', 'whatsappDocument', 'sendWhatsapp', 'sendCorreo', 'sendEmail',
   'sheetsEnabled', 'dataImport', 'dataExport', 'dataWhatsapp',
   'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation',
 ] as const satisfies readonly FeatureKey[]

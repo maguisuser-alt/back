@@ -21,6 +21,9 @@ export const FEATURE_KEYS = [
   // Enviar registros por WhatsApp (hija de whatsappTrazabilidad, la cuenta de WhatsApp de la empresa):
   // se puede quitar por cargo. Va después de su padre: readAllowed la hereda en orden.
   'sendWhatsapp',
+  // Enviar registros por correo (botón "Correo"): encendido por defecto; el root lo puede apagar y cada cargo también.
+  // Distinto de sendEmail, que es el envío AUTOMÁTICO al terminar.
+  'sendCorreo',
 ] as const
 export type FeatureKey = typeof FEATURE_KEYS[number]
 
@@ -42,6 +45,7 @@ export const DEFAULT_ON_KEYS: readonly FeatureKey[] = [
   // Encendido por defecto: las empresas que ya usan el escáner no lo pierden.
   'scannerEnabled',
   'watermark', 'watermarkDate', 'watermarkTime', 'watermarkLocation',
+  'sendCorreo',
 ]
 
 /** Función padre de cada función hija: un hijo solo está disponible si su padre lo está. */
