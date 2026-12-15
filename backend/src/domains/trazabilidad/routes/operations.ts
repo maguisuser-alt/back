@@ -2,6 +2,7 @@ import { Router, type Request } from 'express'
 import { effectiveForSession, sessionPositionFeatures } from '../lib/user-features.js'
 import { buildFeatureView } from '../lib/tracer-features-admin.js'
 import { featureDisabledBody } from '../lib/feature-guard.js'
+import { parseRecipients } from '../lib/email-recipients.js'
 import { getOperationsCollection, getProductsCatalogCollection, getMovementsCollection, getDb } from '../lib/mongodb.js'
 import { generateTrackingCode } from '../lib/tracking-code.js'
 import { uploadToDrive, deletePhotoStorage } from '../lib/drive-upload.js'
@@ -43,15 +44,6 @@ function sessionCanAccess(req: Request, companyId: unknown): boolean {
   return String(companyId ?? '') === s.companyId
 }
 
-function splitEmails(list: string): string[] {
-  return list.split(/[,;]/).map((e) => e.trim().toLowerCase()).filter(Boolean)
-}
-
-function recipientsAllowed(requested: string, configured: string): boolean {
-  const allowed = new Set(splitEmails(configured))
-  const wanted = splitEmails(requested)
-  return wanted.length > 0 && wanted.every((e) => allowed.has(e))
-}
 
 /** Registra una entrada en el log de actividad de la empresa. */
 async function logActivity(
@@ -2118,7 +2110,7 @@ operationsRouter.patch('/:trackingCode/linea-blanca/:productCode/label', async (
  * POST /api/operations/:trackingCode/send-email
  * Envía un registro completo por correo electrónico al destinatario configurado
  * (o al "to" del body). Requiere que sendEmail esté habilitado o que se envíe "to".
- * Body: { to? }
+ * Body: { to? } — correos escritos por el usuario (coma, punto y coma o espacio; máx. 10). Sin `to`: el de la empresa.
  */
 operationsRouter.post('/:trackingCode/send-email', async (req, res) => {
   const { trackingCode } = req.params
@@ -2141,12 +2133,17 @@ operationsRouter.post('/:trackingCode/send-email', async (req, res) => {
       }
     }
     const configuredTo = String((settings?.emailTo as string | undefined) ?? '').trim()
-    const requestedTo = typeof toOverride === 'string' ? toOverride.trim() : ''
-    // QA-08: el destinatario sale de la configuración de la empresa. Un `to` del
-    // body solo se acepta si todas sus direcciones están configuradas (o es root).
-    if (requestedTo && req.session?.role !== 'root' && !recipientsAllowed(requestedTo, configuredTo)) {
-      res.status(400).json({ message: 'Destinatario no permitido: usa el correo configurado de la empresa.', code: 'RECIPIENT_NOT_ALLOWED' })
-      return
+    // Correos escritos en el modal de Tracer (quien tiene el permiso "Enviar registros por correo").
+    // Se validan y se limitan a MAX_RECIPIENTS; sin `to` se usa el correo configurado de la empresa.
+    let requestedTo = ''
+    const hasOverride = Array.isArray(toOverride) || (typeof toOverride === 'string' && toOverride.trim() !== '')
+    if (hasOverride) {
+      const parsed = parseRecipients(toOverride)
+      if (!parsed.ok) {
+        res.status(400).json({ message: parsed.message, code: parsed.code, ...(parsed.invalid ? { invalid: parsed.invalid } : {}) })
+        return
+      }
+      requestedTo = parsed.list.join(',')
     }
     const to = requestedTo || configuredTo
     if (!to) {
