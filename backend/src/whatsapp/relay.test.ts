@@ -54,3 +54,42 @@ test('relay: principal sin respuesta → 503 claro; petición ya reenviada → 5
   await mw({ method: 'GET', url: '/status', path: '/status', headers: { [RELAYED_HEADER]: '1' } } as any, loop, () => {})
   assert.equal(loop.statusCode, 508)
 })
+
+test('failover auto: reenvía con el principal vivo, atiende local tras 3 fallos y vuelve tras 2 aciertos', async () => {
+  const { __resetFailoverForTests, recordPrimaryHealth, onWhatsAppRelayChange, whatsAppRole, whatsAppFailoverStatus } = await import('./relay.js')
+  __resetFailoverForTests()
+  const auto = { WHATSAPP_ROLE: 'auto', RENDER_EXTERNAL_URL: 'https://ommex-backend-2ea0.onrender.com' }
+  assert.equal(whatsAppRole(auto), 'auto')
+  assert.equal(whatsAppRole({}), 'local')
+  assert.equal(isWhatsAppRelay(auto), true)
+  const changes: boolean[] = []
+  onWhatsAppRelayChange((relay) => changes.push(relay))
+  recordPrimaryHealth(false); recordPrimaryHealth(false)
+  assert.equal(isWhatsAppRelay(auto), true, 'dos fallos no bastan (un arranque en frío no conmuta)')
+  recordPrimaryHealth(true); recordPrimaryHealth(false); recordPrimaryHealth(false)
+  assert.equal(isWhatsAppRelay(auto), true, 'un acierto reinicia la cuenta')
+  recordPrimaryHealth(false)
+  assert.equal(isWhatsAppRelay(auto), false)
+  assert.equal(whatsAppFailoverStatus(auto).mode, 'local')
+  // relay fijo y el propio principal no dependen de la salud.
+  assert.equal(isWhatsAppRelay(backup), true)
+  assert.equal(isWhatsAppRelay({ WHATSAPP_ROLE: 'auto', RENDER_EXTERNAL_URL: 'https://ommex-backend.onrender.com' }), false)
+  recordPrimaryHealth(true)
+  assert.equal(isWhatsAppRelay(auto), false)
+  recordPrimaryHealth(true)
+  assert.equal(isWhatsAppRelay(auto), true)
+  assert.deepEqual(changes, [false, true])
+  __resetFailoverForTests()
+})
+
+test('failover: salud del principal solo cuenta con 200 y status ok', async () => {
+  const { checkPrimaryHealth } = await import('./relay.js')
+  const ok = (async () => new Response('{"status":"ok"}', { status: 200 })) as unknown as typeof fetch
+  const suspended = (async () => new Response('Service Suspended', { status: 503 })) as unknown as typeof fetch
+  const html = (async () => new Response('<html>', { status: 200 })) as unknown as typeof fetch
+  const down = (async () => { throw new Error('timeout') }) as unknown as typeof fetch
+  assert.equal(await checkPrimaryHealth(ok), true)
+  assert.equal(await checkPrimaryHealth(suspended), false)
+  assert.equal(await checkPrimaryHealth(html), false)
+  assert.equal(await checkPrimaryHealth(down), false)
+})

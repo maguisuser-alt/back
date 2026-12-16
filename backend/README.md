@@ -151,13 +151,30 @@ Solución: en el servidor de **respaldo** define
 
 | Variable | Valor |
 |---|---|
-| `WHATSAPP_ROLE` | `relay` |
+| `WHATSAPP_ROLE` | `auto` (conmutación automática) o `relay` (siempre reenvía) |
 | `WHATSAPP_PRIMARY_URL` | `https://ommex-backend.onrender.com` (opcional; es el valor por defecto) |
 
 El respaldo deja de abrir WhatsApp y reenvía al principal todas las rutas
 `/trazabilidad/api/whatsapp-web/*` y `/turnos/api/whatsapp-turnos/*` (estado,
 QR, código, envíos, trabajos). Tampoco reanuda sesiones ni manda recordatorios.
 En el principal **no** se define (si se define por error, se ignora).
+
+### Conmutación automática (`WHATSAPP_ROLE=auto`, recomendado)
+
+Con `auto` en el respaldo ya no hay que cambiar variables al pasar de un
+servidor a otro:
+
+1. El respaldo consulta `GET <principal>/health` cada 20 s.
+2. Mientras el principal responde `200 {"status":"ok"}`, reenvía (igual que `relay`).
+3. Tras **3** fallos seguidos (suspendido, caído, 503, sin respuesta en 75 s)
+   atiende WhatsApp él mismo: reanuda las sesiones guardadas en Mongo (sin QR
+   nuevo), envía recordatorios y solicitudes de turno.
+4. Tras **2** respuestas correctas del principal vuelve a reenviar; el
+   principal recupera la sesión con el permiso de `session-lease.ts` (el
+   respaldo la suelta cuando no está enviando).
+
+Estado visible sin token en `GET /health` → `whatsapp: { role, mode, primaryUp, lastCheckAt, lastChangeAt }`
+(`mode` = `relay` reenvía, `local` atiende aquí).
 
 Requisitos: el **mismo** `JWT_SECRET` y `AUTH_TOKEN_SECRET` en los dos
 servidores (el principal valida los tokens que reenvía el respaldo).

@@ -21,6 +21,7 @@ import { dbNameOf, ping } from './core/mongo.js'
 import { turnosRouter } from './domains/turnos/index.js'
 import { trazabilidadRouter } from './domains/trazabilidad/index.js'
 import { academiaRouter } from './domains/academia/index.js'
+import { whatsAppFailoverStatus } from './whatsapp/relay.js'
 
 export const app = express()
 
@@ -81,6 +82,7 @@ app.get('/health', (_req, res) => {
     service: 'ommex-backend',
     apiLevel: API_LEVEL,
     commit: (process.env.RENDER_GIT_COMMIT ?? '').slice(0, 7) || undefined,
+    whatsapp: whatsAppFailoverStatus(),
     timestamp: new Date().toISOString(),
   })
 })

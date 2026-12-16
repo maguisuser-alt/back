@@ -5,7 +5,7 @@
  * Se monta en el backend unificado bajo el prefijo /turnos, por lo que las
  * rutas quedan como /turnos/api/... y /turnos/health.
  */
-import { isWhatsAppRelay, proxyWhatsAppToPrimary } from '../../whatsapp/relay.js'
+import { isWhatsAppRelay, onWhatsAppRelayChange, startWhatsAppFailoverMonitor, whatsAppRoute } from '../../whatsapp/relay.js'
 import { Router } from 'express'
 import swaggerUi from 'swagger-ui-express'
 import { dbNameOf } from '../../core/mongo.js'
@@ -107,12 +107,8 @@ turnosRouter.use('/api/reports', reportsRouter)
 // WhatsApp de Turnos: solo se monta si está habilitado por configuración.
 if (isWhatsAppTurnosEnabled()) {
   // Requiere JWT de turnos (o llamada interna de trazabilidad); antes era público (QA-06).
-  if (isWhatsAppRelay()) {
-    // Servidor de respaldo: WhatsApp lo atiende SOLO el principal (ver whatsapp/relay.ts).
-    turnosRouter.use('/api/whatsapp-turnos', requireWhatsAppTurnosAccess, proxyWhatsAppToPrimary('/turnos/api/whatsapp-turnos'))
-  } else {
-    turnosRouter.use('/api/whatsapp-turnos', requireWhatsAppTurnosAccess, whatsappTurnosRouter)
-  }
+  // Decide en cada petición: reenvío al principal o WhatsApp local (ver whatsapp/relay.ts).
+  turnosRouter.use('/api/whatsapp-turnos', requireWhatsAppTurnosAccess, whatsAppRoute(whatsappTurnosRouter, '/turnos/api/whatsapp-turnos'))
   turnosRouter.use('/api/whatsapp-config', whatsappConfigRouter)
   console.log('[turnos] WhatsApp Turnos habilitado (ENABLE_WHATSAPP_TURNOS=true).')
 }
@@ -132,10 +128,13 @@ let whatsappMaintenanceStarted = false
 function startWhatsAppMaintenance() {
   if (whatsappMaintenanceStarted) return
   if (!isWhatsAppTurnosEnabled()) return
-  if (isWhatsAppRelay()) return // el principal mantiene las sesiones
   whatsappMaintenanceStarted = true
-  void resumeSavedSessions()
-  setInterval(() => { void reconnectDroppedSessions() }, 60_000)
+  startWhatsAppFailoverMonitor()
+  // En modo reenvío el principal mantiene las sesiones; al pasar a local
+  // (conmutación automática) se reanudan aquí las guardadas.
+  if (!isWhatsAppRelay()) void resumeSavedSessions()
+  onWhatsAppRelayChange((relay) => { if (!relay) void resumeSavedSessions() })
+  setInterval(() => { if (!isWhatsAppRelay()) void reconnectDroppedSessions() }, 60_000)
 }
 
 /** Inicializa el dominio: conexión (lazy) y job de autocierre de turnos. */
@@ -159,7 +158,8 @@ export async function initTurnos(): Promise<void> {
   // WhatsApp y recordatorio solo en el principal. Retraso inicial para no competir con el arranque.
   setTimeout(() => {
     setInterval(() => { void runTurnRequestJobs().catch((e) => console.warn('[solicitudes]', e instanceof Error ? e.name : 'error')) }, TURN_REQUEST_INTERVAL_MS)
-    if (!isWhatsAppRelay()) setInterval(() => { void runTurnRequestWhatsAppJobs().catch((e) => console.warn('[solicitudes]', e instanceof Error ? e.name : 'error')) }, TURN_REQUEST_INTERVAL_MS)
+    // runTurnRequestWhatsAppJobs no hace nada mientras este servidor reenvía (se decide en cada vuelta).
+    setInterval(() => { void runTurnRequestWhatsAppJobs().catch((e) => console.warn('[solicitudes]', e instanceof Error ? e.name : 'error')) }, TURN_REQUEST_INTERVAL_MS)
   }, 20_000)
-  if (!isWhatsAppRelay()) setInterval(() => { void runTurnReminders().catch((e) => console.warn('[recordatorios]', e instanceof Error ? e.message : e)) }, REMINDER_INTERVAL_MS)
+  setInterval(() => { if (!isWhatsAppRelay()) void runTurnReminders().catch((e) => console.warn('[recordatorios]', e instanceof Error ? e.message : e)) }, REMINDER_INTERVAL_MS)
 }

@@ -6,7 +6,7 @@
  * Se monta en el backend unificado bajo el prefijo /trazabilidad, por lo que
  * las rutas quedan como /trazabilidad/api/...
  */
-import { isWhatsAppRelay, primaryBaseUrl, proxyWhatsAppToPrimary } from '../../whatsapp/relay.js'
+import { isWhatsAppRelay, onWhatsAppRelayChange, primaryBaseUrl, startWhatsAppFailoverMonitor, whatsAppRole, whatsAppRoute } from '../../whatsapp/relay.js'
 import { Router } from 'express'
 import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
 import { rejectMongoOperators } from '../../core/sanitize.js'
@@ -66,14 +66,11 @@ trazabilidadRouter.use('/api/uploads', protectedRoute, uploadsRouter)
 trazabilidadRouter.use('/api/whatsapp', protectedRoute, whatsappRouter)
 // WhatsApp Web (Baileys, vía QR) — módulo opcional, solo si está habilitado.
 if (process.env.ENABLE_WHATSAPP_WEB === 'true') {
-  if (isWhatsAppRelay()) {
-    // Servidor de respaldo: WhatsApp lo atiende SOLO el principal (ver whatsapp/relay.ts).
-    trazabilidadRouter.use('/api/whatsapp-web', protectedRoute, proxyWhatsAppToPrimary('/trazabilidad/api/whatsapp-web'))
-    console.log(`[trazabilidad] WhatsApp Web en modo REENVÍO → ${primaryBaseUrl()}`)
-  } else {
-    trazabilidadRouter.use('/api/whatsapp-web', protectedRoute, whatsappWebRouter)
-    console.log('[trazabilidad] WhatsApp Web (Baileys) HABILITADO en /trazabilidad/api/whatsapp-web')
-  }
+  // Decide en cada petición: reenvío al principal o WhatsApp local (ver whatsapp/relay.ts).
+  trazabilidadRouter.use('/api/whatsapp-web', protectedRoute, whatsAppRoute(whatsappWebRouter, '/trazabilidad/api/whatsapp-web'))
+  if (whatsAppRole() === 'auto') console.log(`[trazabilidad] WhatsApp Web con conmutación automática (principal: ${primaryBaseUrl()})`)
+  else if (isWhatsAppRelay()) console.log(`[trazabilidad] WhatsApp Web en modo REENVÍO → ${primaryBaseUrl()}`)
+  else console.log('[trazabilidad] WhatsApp Web (Baileys) HABILITADO en /trazabilidad/api/whatsapp-web')
 }
 
 // Rutas administrativas: exigen JWT root (turnos/academia) o la cabecera X-Admin-Token = ADMIN_TOKEN.
@@ -90,10 +87,13 @@ let whatsappMaintenanceStarted = false
 function startWhatsAppMaintenance() {
   if (whatsappMaintenanceStarted) return
   if (!isWhatsAppWebEnabled()) return
-  if (isWhatsAppRelay()) return // el principal mantiene las sesiones
   whatsappMaintenanceStarted = true
-  void resumeSavedSessions()
-  setInterval(() => { void reconnectDroppedSessions() }, 60_000)
+  startWhatsAppFailoverMonitor()
+  // En modo reenvío el principal mantiene las sesiones; al pasar a local
+  // (conmutación automática) se reanudan aquí las guardadas.
+  if (!isWhatsAppRelay()) void resumeSavedSessions()
+  onWhatsAppRelayChange((relay) => { if (!relay) void resumeSavedSessions() })
+  setInterval(() => { if (!isWhatsAppRelay()) void reconnectDroppedSessions() }, 60_000)
 }
 
 /**
