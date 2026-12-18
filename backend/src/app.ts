@@ -22,6 +22,7 @@ import { turnosRouter } from './domains/turnos/index.js'
 import { trazabilidadRouter } from './domains/trazabilidad/index.js'
 import { academiaRouter } from './domains/academia/index.js'
 import { whatsAppFailoverStatus } from './whatsapp/relay.js'
+import { cachedServerRouting } from './core/server-routing.js'
 
 export const app = express()
 
@@ -83,6 +84,7 @@ app.get('/health', (_req, res) => {
     apiLevel: API_LEVEL,
     commit: (process.env.RENDER_GIT_COMMIT ?? '').slice(0, 7) || undefined,
     whatsapp: whatsAppFailoverStatus(),
+    routing: { preferred: cachedServerRouting().preferred },
     timestamp: new Date().toISOString(),
   })
 })
