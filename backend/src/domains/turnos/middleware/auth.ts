@@ -1,7 +1,8 @@
 import type { NextFunction, Request, Response } from 'express'
 import { verifyToken } from '../lib/auth.js'
 import { getUsersCollection } from '../lib/mongodb.js'
-import { isCompanyActive, isUserActive } from '../lib/access-cache.js'
+import { getSessionLimit, isCompanyActive, isUserActive } from '../lib/access-cache.js'
+import { isSessionAlive } from '../lib/user-sessions.js'
 import type { AuthUser, UserRole } from '../types.js'
 
 declare global {
@@ -53,6 +54,18 @@ async function checkCompanyActive(request: Request, response: Response, next: Ne
     }
     if (!(await isUserActive(userId, companyId))) {
       response.status(401).json({ code: 'USER_INACTIVE', message: 'Tu usuario fue desactivado. Contacta al administrador de tu empresa.' })
+      return
+    }
+    // Límite de dispositivos: la sesión del token debe seguir abierta. Un token
+    // viejo (sin sesión) solo sirve si el usuario no tiene límite.
+    const { sid } = request.authUser!
+    if (sid) {
+      if (!(await isSessionAlive(sid))) {
+        response.status(401).json({ code: 'SESSION_CLOSED', message: 'Tu sesión se cerró porque se inició en otro dispositivo o el administrador la cerró.' })
+        return
+      }
+    } else if ((await getSessionLimit(userId, companyId)) > 0) {
+      response.status(401).json({ code: 'SESSION_CLOSED', message: 'Tu acceso ahora tiene límite de dispositivos. Inicia sesión de nuevo.' })
       return
     }
   } catch {

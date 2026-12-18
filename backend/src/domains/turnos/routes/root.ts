@@ -10,6 +10,7 @@ import { checkStatusChange } from '../lib/user-admin.js'
 import { applyRootFeatures } from '../../trazabilidad/routes/settings.js'
 import { readTracerStates, toTracerState, type TracerState } from '../../trazabilidad/lib/tracer-features-admin.js'
 import { getServerRouting, parsePreferred, setServerRouting } from '../../../core/server-routing.js'
+import { closeUserSessions, enforceLimit, listSessionsByUser, parseSessionLimit, resolveSessionLimit } from '../lib/user-sessions.js'
 import { buildRootTracerSettings, flattenTracerState } from '../lib/root-tracer.js'
 import { diffChanges, insertConfigAudit, maskEmailList, recordConfigAudit } from '../lib/config-audit.js'
 import { assignableCatalog, baseModulesFor, controlledModulesFor, effectiveEnabledModules } from '../lib/position-access.js'
@@ -132,6 +133,7 @@ rootRouter.get('/companies', async (_request, response) => {
         adminCount,
         employeeCount,
         inactiveCount,
+        maxSessionsPerUser: resolveSessionLimit(undefined, company.maxSessionsPerUser),
         createdAt: company.createdAt,
       }
     }),
@@ -431,6 +433,8 @@ rootRouter.get('/companies/:companyId/users', async (request, response) => {
 
   const usersCol = await getUsersCollection()
   const users = await usersCol.find({ companyId }).toArray()
+  let sessions = new Map<string, Array<{ sid: string; device: string; createdAt: string; lastSeenAt: string }>>()
+  try { sessions = await listSessionsByUser(users.map((u) => u.id)) } catch { /* el panel muestra 0 */ }
 
   const list = users.map((u) => ({
     id: u.id,
@@ -443,6 +447,10 @@ rootRouter.get('/companies/:companyId/users', async (request, response) => {
     role: u.role,
     activa: u.activa ?? true,
     tienePassword: Boolean(u.passwordHash),
+    // Límite de dispositivos: propio (null = el de la empresa) y el que aplica.
+    maxSessions: typeof u.maxSessions === 'number' ? u.maxSessions : null,
+    effectiveMaxSessions: resolveSessionLimit(u.maxSessions, company.maxSessionsPerUser),
+    sessions: (sessions.get(u.id) ?? []).map(({ device, createdAt, lastSeenAt }) => ({ device, createdAt, lastSeenAt })),
     createdAt: u.createdAt,
   }))
 
@@ -474,6 +482,66 @@ rootRouter.patch('/companies/:companyId/users/:userId/status', async (request, r
   await usersCol.updateOne({ id: userId }, { $set: { activa } })
   invalidateAccess({ userId })
   response.json({ message: `${user.nombreCompleto} ${activa ? 'activado' : 'desactivado'}.`, activa })
+})
+
+// ── Límite de dispositivos (sesiones a la vez) ─────────────────────────────
+// PATCH /api/root/companies/:companyId/session-limit  Body: { maxSessionsPerUser: 0..20 } (0 = sin límite)
+rootRouter.patch('/companies/:companyId/session-limit', async (request, response) => {
+  const { companyId } = request.params
+  const parsed = parseSessionLimit((request.body as { maxSessionsPerUser?: unknown } | undefined)?.maxSessionsPerUser, false)
+  if (!parsed.ok) {
+    response.status(400).json({ code: 'INVALID_SESSION_LIMIT', message: 'El límite debe ser un número entre 0 (sin límite) y 20.' })
+    return
+  }
+  const companiesCol = await getCompaniesCollection()
+  const result = await companiesCol.updateOne({ id: companyId }, { $set: { maxSessionsPerUser: parsed.value as number } })
+  if (!result.matchedCount) {
+    response.status(404).json({ message: 'Empresa no encontrada.' })
+    return
+  }
+  invalidateAccess({ companyId })
+  // Aplica el límite ya: cierra las sesiones más antiguas que sobren (usuarios sin límite propio).
+  let closed = 0
+  if ((parsed.value as number) > 0) {
+    const users = await (await getUsersCollection()).find({ companyId, $or: [{ maxSessions: null }, { maxSessions: { $exists: false } }] } as never, { projection: { _id: 0, id: 1 } }).toArray()
+    for (const u of users) { invalidateAccess({ userId: u.id }); closed += await enforceLimit(u.id, parsed.value as number) }
+  }
+  response.json({ maxSessionsPerUser: parsed.value, sessionsClosed: closed, message: parsed.value ? `Cada usuario podrá tener ${parsed.value} ${parsed.value === 1 ? 'dispositivo' : 'dispositivos'} a la vez.` : 'Sin límite de dispositivos.' })
+})
+
+// PATCH /api/root/companies/:companyId/users/:userId/session-limit  Body: { maxSessions: 0..20 | null } (null = el de la empresa)
+rootRouter.patch('/companies/:companyId/users/:userId/session-limit', async (request, response) => {
+  const { companyId, userId } = request.params
+  const parsed = parseSessionLimit((request.body as { maxSessions?: unknown } | undefined)?.maxSessions, true)
+  if (!parsed.ok) {
+    response.status(400).json({ code: 'INVALID_SESSION_LIMIT', message: 'El límite debe ser un número entre 0 (sin límite) y 20, o vacío para usar el de la empresa.' })
+    return
+  }
+  const usersCol = await getUsersCollection()
+  const user = await usersCol.findOne({ id: userId, companyId })
+  if (!user) {
+    response.status(404).json({ message: 'Empleado no encontrado en esta empresa.' })
+    return
+  }
+  if (parsed.value === null) await usersCol.updateOne({ id: userId }, { $unset: { maxSessions: '' } } as never)
+  else await usersCol.updateOne({ id: userId }, { $set: { maxSessions: parsed.value } } as never)
+  invalidateAccess({ userId })
+  const company = await (await getCompaniesCollection()).findOne({ id: companyId }, { projection: { _id: 0, maxSessionsPerUser: 1 } })
+  const effective = resolveSessionLimit(parsed.value, company?.maxSessionsPerUser)
+  const closed = await enforceLimit(userId, effective)
+  response.json({ maxSessions: parsed.value, effectiveMaxSessions: effective, sessionsClosed: closed })
+})
+
+// POST /api/root/companies/:companyId/users/:userId/sessions/close → cierra todas sus sesiones abiertas.
+rootRouter.post('/companies/:companyId/users/:userId/sessions/close', async (request, response) => {
+  const { companyId, userId } = request.params
+  const user = await (await getUsersCollection()).findOne({ id: userId, companyId })
+  if (!user) {
+    response.status(404).json({ message: 'Empleado no encontrado en esta empresa.' })
+    return
+  }
+  const closed = await closeUserSessions(userId)
+  response.json({ sessionsClosed: closed, message: closed === 1 ? 'Se cerró 1 sesión.' : closed ? `Se cerraron ${closed} sesiones.` : 'No tenía sesiones abiertas.' })
 })
 
 // ── DELETE /api/root/companies/:companyId/users/:userId ─────────────────────

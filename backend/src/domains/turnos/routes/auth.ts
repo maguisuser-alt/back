@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { Router } from 'express'
-import { signToken } from '../lib/auth.js'
+import { signToken, verifyToken } from '../lib/auth.js'
+import { closeSession, openSession, resolveSessionLimit, touchSession } from '../lib/user-sessions.js'
+import { getServerRouting } from '../../../core/server-routing.js'
 import { requireAuth } from '../middleware/auth.js'
 import { getCompaniesCollection, getPositionsCollection, getUsersCollection } from '../lib/mongodb.js'
 import { getDefaultModulesByType, getDefaultSettings, resolveAllowedModules, resolvePermissionLevels } from '../lib/access.js'
@@ -156,14 +158,29 @@ authRouter.post('/login', async (request, response) => {
       return
     }
 
+    // Sesión por dispositivo: con límite, cierra las más antiguas que sobren.
+    const limit = resolveSessionLimit(user.maxSessions, company?.maxSessionsPerUser)
+    let sid: string | undefined
+    let sessionsClosed = 0
+    try {
+      const opened = await openSession({ userId: user.id, companyId: user.companyId, ua: request.headers['user-agent'], limit })
+      sid = opened.sid
+      sessionsClosed = opened.closed
+    } catch (err) {
+      // Sin registro de sesión no se puede aplicar un límite: solo se deja pasar si no hay límite.
+      if (limit > 0) throw err
+    }
+
     const token = signToken({
       userId: user.id,
       companyId: user.companyId,
       role: user.role,
+      ...(sid ? { sid } : {}),
     })
 
     response.json({
       token,
+      ...(sessionsClosed ? { sessionsClosed } : {}),
       user: {
         id: user.id,
         companyId: user.companyId,
@@ -243,12 +260,29 @@ authRouter.get('/session', requireAuth, async (request, response) => {
         : null,
     }
     const version = createHash('sha1').update(JSON.stringify(payload)).digest('hex').slice(0, 12)
+    if (request.authUser!.sid) touchSession(request.authUser!.sid)
     response.setHeader('Cache-Control', 'no-store')
-    response.json({ ...payload, version })
+    // routing: servidor elegido por el root; la app cambia de servidor en el siguiente sondeo (≈10 s).
+    response.json({ ...payload, version, routing: { preferred: (await getServerRouting()).preferred } })
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Error desconocido'
     respondServerError(response, error, 'No se pudo leer la sesión.')
   }
+})
+
+/**
+ * POST /api/auth/logout — cierra la sesión de este dispositivo (libera un cupo
+ * del límite de dispositivos). Sin token o con token viejo no hace nada.
+ */
+authRouter.post('/logout', async (request, response) => {
+  const authorization = request.headers.authorization
+  if (authorization?.startsWith('Bearer ')) {
+    try {
+      const { sid } = verifyToken(authorization.slice(7))
+      if (sid) await closeSession(sid)
+    } catch { /* token vencido o inválido: nada que cerrar */ }
+  }
+  response.json({ ok: true })
 })
 
 authRouter.get('/member-invitations/:token', async (request, response) => {

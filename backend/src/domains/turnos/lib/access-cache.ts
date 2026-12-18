@@ -8,11 +8,12 @@
  * petición, no tras el vencimiento de la caché).
  */
 import { getCompaniesCollection, getUsersCollection } from './mongodb.js'
+import { resolveSessionLimit } from './user-sessions.js'
 
 const TTL_MS = 10_000
 
-const companyCache = new Map<string, { activa: boolean; at: number }>()
-const userCache = new Map<string, { activa: boolean; companyId: string; at: number }>()
+const companyCache = new Map<string, { activa: boolean; maxSessionsPerUser?: unknown; at: number }>()
+const userCache = new Map<string, { activa: boolean; companyId: string; maxSessions?: unknown; at: number }>()
 
 /** false solo si la empresa existe y está marcada como inactiva. */
 export async function isCompanyActive(companyId: string): Promise<boolean> {
@@ -20,10 +21,10 @@ export async function isCompanyActive(companyId: string): Promise<boolean> {
   if (hit && Date.now() - hit.at < TTL_MS) return hit.activa
   const company = (await (await getCompaniesCollection()).findOne(
     { id: companyId } as never,
-    { projection: { _id: 0, activa: 1 } },
-  )) as { activa?: boolean } | null
+    { projection: { _id: 0, activa: 1, maxSessionsPerUser: 1 } },
+  )) as { activa?: boolean; maxSessionsPerUser?: unknown } | null
   const activa = company?.activa !== false
-  companyCache.set(companyId, { activa, at: Date.now() })
+  companyCache.set(companyId, { activa, maxSessionsPerUser: company?.maxSessionsPerUser, at: Date.now() })
   return activa
 }
 
@@ -36,11 +37,17 @@ export async function isUserActive(userId: string, companyId: string): Promise<b
   if (hit && Date.now() - hit.at < TTL_MS) return hit.activa && hit.companyId === companyId
   const user = (await (await getUsersCollection()).findOne(
     { id: userId } as never,
-    { projection: { _id: 0, activa: 1, companyId: 1 } },
-  )) as { activa?: boolean; companyId?: string } | null
+    { projection: { _id: 0, activa: 1, companyId: 1, maxSessions: 1 } },
+  )) as { activa?: boolean; companyId?: string; maxSessions?: unknown } | null
   const activa = Boolean(user) && user!.activa !== false
-  userCache.set(userId, { activa, companyId: user?.companyId ?? '', at: Date.now() })
+  userCache.set(userId, { activa, companyId: user?.companyId ?? '', maxSessions: user?.maxSessions, at: Date.now() })
   return activa && user?.companyId === companyId
+}
+
+/** Límite de sesiones a la vez del usuario (0 = sin límite). Usa la misma caché. */
+export async function getSessionLimit(userId: string, companyId: string): Promise<number> {
+  await Promise.all([isCompanyActive(companyId), isUserActive(userId, companyId)])
+  return resolveSessionLimit(userCache.get(userId)?.maxSessions, companyCache.get(companyId)?.maxSessionsPerUser)
 }
 
 /** Llamar tras cambiar empresa/usuario: el siguiente request lee el valor real. */
