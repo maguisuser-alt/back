@@ -595,7 +595,7 @@ rootRouter.put('/server-routing', async (request, response) => {
   try {
     const value = await setServerRouting(preferred, 'root')
     console.log(`[root] Servidor en uso cambiado a ${preferred}.`)
-    response.json({ ...value, message: preferred === 'fallback' ? 'Las apps usarán el servidor de respaldo.' : 'Las apps usarán el servidor principal.' })
+    response.json({ ...value, message: preferred === 'fallback' ? 'Las compañías usarán el servidor de respaldo.' : 'Las compañías usarán el servidor principal.' })
   } catch {
     response.status(500).json({ message: 'No se pudo guardar el servidor en uso.' })
   }
