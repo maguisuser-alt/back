@@ -567,6 +567,8 @@ export type Company = {
   enabledModules: AccessModule[]
   settings: CompanySettings
   activa: boolean
+  /** Sesiones abiertas a la vez por usuario (0 o ausente = sin límite). La fija el root. */
+  maxSessionsPerUser?: number
   createdAt: string
   /** Marca de la empresa (ADR 0009). Ausente = marca Klock por defecto; los documentos viejos no la tienen. */
   branding?: CompanyBranding
@@ -674,6 +676,8 @@ export type User = {
   }
   /** Permisos por usuario sobre el cargo (opcional; ver ADR 0006). Los admin lo ignoran. */
   accessOverrides?: AccessOverrides
+  /** Límite propio de sesiones a la vez (null/ausente = el de la empresa; 0 = sin límite). */
+  maxSessions?: number | null
   createdAt: string
 }
 
@@ -969,4 +973,6 @@ export type AuthUser = {
   userId: string
   companyId: string
   role: UserRole | 'root'
+  /** Sesión abierta al iniciar sesión (límite de dispositivos). Tokens viejos no la traen. */
+  sid?: string
 }

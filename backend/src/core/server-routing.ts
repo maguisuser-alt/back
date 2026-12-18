@@ -22,7 +22,7 @@ export interface ServerRouting {
 
 const COLLECTION = 'platform_settings'
 const DOC_ID = 'server-routing'
-const CACHE_MS = 30_000
+const CACHE_MS = 5_000
 
 const DEFAULT_ROUTING: ServerRouting = { preferred: 'primary', updatedAt: null, updatedBy: null }
 
