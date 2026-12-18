@@ -9,6 +9,7 @@ import { invalidateAccess } from '../lib/access-cache.js'
 import { checkStatusChange } from '../lib/user-admin.js'
 import { applyRootFeatures } from '../../trazabilidad/routes/settings.js'
 import { readTracerStates, toTracerState, type TracerState } from '../../trazabilidad/lib/tracer-features-admin.js'
+import { getServerRouting, parsePreferred, setServerRouting } from '../../../core/server-routing.js'
 import { buildRootTracerSettings, flattenTracerState } from '../lib/root-tracer.js'
 import { diffChanges, insertConfigAudit, maskEmailList, recordConfigAudit } from '../lib/config-audit.js'
 import { assignableCatalog, baseModulesFor, controlledModulesFor, effectiveEnabledModules } from '../lib/position-access.js'
@@ -571,5 +572,31 @@ rootRouter.put('/mfe-config', async (request, response) => {
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Error desconocido'
     response.status(500).json({ message: 'Error al guardar la configuración de microfrontends.', detail: message })
+  }
+})
+
+// ── Servidor en uso (preferido por los frontends) ──
+// GET /api/root/server-routing → { preferred, updatedAt, updatedBy }
+rootRouter.get('/server-routing', async (_request, response) => {
+  try {
+    response.json(await getServerRouting())
+  } catch {
+    response.status(500).json({ message: 'No se pudo leer el servidor en uso.' })
+  }
+})
+
+// PUT /api/root/server-routing  Body: { preferred: 'primary' | 'fallback' }
+rootRouter.put('/server-routing', async (request, response) => {
+  const preferred = parsePreferred((request.body as { preferred?: unknown } | undefined)?.preferred)
+  if (!preferred) {
+    response.status(400).json({ message: 'El servidor debe ser "primary" o "fallback".', code: 'INVALID_SERVER' })
+    return
+  }
+  try {
+    const value = await setServerRouting(preferred, 'root')
+    console.log(`[root] Servidor en uso cambiado a ${preferred}.`)
+    response.json({ ...value, message: preferred === 'fallback' ? 'Las apps usarán el servidor de respaldo.' : 'Las apps usarán el servidor principal.' })
+  } catch {
+    response.status(500).json({ message: 'No se pudo guardar el servidor en uso.' })
   }
 })
