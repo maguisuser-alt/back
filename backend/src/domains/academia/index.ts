@@ -17,6 +17,7 @@ import { academicAttendanceRouter } from './routes/academic-attendance.js'
 import { authRouter } from './routes/auth.js'
 import { companiesRouter } from './routes/companies.js'
 import { locationsRouter } from './routes/locations.js'
+import { boardRouter } from './routes/board.js'
 import { rootRouter } from './routes/root.js'
 import { settingsRouter } from './routes/settings.js'
 import { connectMongo } from './lib/mongodb.js'
@@ -54,6 +55,7 @@ academiaRouter.use('/api/settings', settingsRouter)
 academiaRouter.use('/api/locations', locationsRouter)
 academiaRouter.use('/api/mfe', mfeRouter)
 academiaRouter.use('/api/academic', academicRouter)
+academiaRouter.use('/api/board', boardRouter)
 academiaRouter.use('/api/academic-attendance', academicAttendanceRouter)
 
 /** Reintenta la conexión a MongoDB en segundo plano sin bloquear el servidor. */
