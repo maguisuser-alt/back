@@ -625,6 +625,8 @@ export type Position = {
   accessUpdatedBy?: string
   /** Funciones de Tracer por cargo (ADR 0015). Solo claves ADMIN_TRACER_KEYS; ausente/null = lo de la empresa. */
   tracerFeatures?: Record<string, boolean>
+  /** false = las personas con este cargo no pueden entrar a Klock (sí a Horarios por fuera, con documento y PIN). Ausente = sí. */
+  klockAccess?: boolean
   valorHora?: number
   activa: boolean
   createdAt: string

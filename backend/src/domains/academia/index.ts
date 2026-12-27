@@ -5,6 +5,7 @@
  * Se monta en el backend unificado bajo el prefijo /academia, por lo que las
  * rutas quedan como /academia/api/... (antes: academia-ommex.fly.dev/api/...).
  */
+import { migrateLinkedLocations } from './lib/database.js'
 import { Router } from 'express'
 import { dbNameOf } from '../../core/mongo.js'
 import { jsonAuth, jsonDefault, jsonUpload } from '../../core/body-limits.js'
@@ -74,6 +75,8 @@ export async function initAcademia(): Promise<void> {
   try {
     await connectMongo()
     console.log('[academia] MongoDB conectado.')
+    // Sedes compartidas con Klock: pasa las que las instituciones vinculadas tenían solo aquí.
+    void migrateLinkedLocations().catch((e) => console.warn('[academia] No se pudieron migrar las sedes:', e instanceof Error ? e.message : e))
   } catch (err) {
     console.warn('[academia] MongoDB no disponible al iniciar; se reintentará en segundo plano.', err instanceof Error ? err.message : err)
     retryMongo()
