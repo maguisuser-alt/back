@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { Router } from 'express'
 import { signToken, verifyToken } from '../lib/auth.js'
+import { KLOCK_DENIED, klockEntryDenied } from '../lib/klock-entry.js'
 import { closeSession, openSession, resolveSessionLimit, touchSession } from '../lib/user-sessions.js'
 import { getServerRouting } from '../../../core/server-routing.js'
 import { requireAuth } from '../middleware/auth.js'
@@ -158,6 +159,13 @@ authRouter.post('/login', async (request, response) => {
       return
     }
 
+    // Permiso "Acceso a Klock" del cargo (los demás entran a Horarios por fuera de Klock).
+    const userPosition = user.positionId ? db.positions.find((p) => p.id === user.positionId && p.companyId === user.companyId) : undefined
+    if (klockEntryDenied(user, userPosition)) {
+      response.status(403).json(KLOCK_DENIED)
+      return
+    }
+
     // Sesión por dispositivo: con límite, cierra las más antiguas que sobren.
     const limit = resolveSessionLimit(user.maxSessions, company?.maxSessionsPerUser)
     let sid: string | undefined
@@ -238,6 +246,10 @@ authRouter.get('/session', requireAuth, async (request, response) => {
     const position = user.positionId
       ? await positionsCol.findOne({ id: user.positionId } as never, { projection: { _id: 0 } }) as Position | null
       : null
+    if (klockEntryDenied(user, position)) {
+      response.status(403).json(KLOCK_DENIED)
+      return
+    }
     // Mini "base de datos" con lo justo para resolver permisos.
     const db = { companies: company ? [company] : [], positions: position ? [position] : [], users: [user] } as unknown as DatabaseSchema
     const allowedModules = resolveAllowedModules(db, user)

@@ -21,6 +21,8 @@ import {
   getUserInvitationsCollection,
   getUsersCollection,
 } from './mongodb.js'
+import { linkedCompanies, mergeLocations } from './shared-locations.js'
+import { getLocationsCollection as getTurnosLocationsCollection } from '../../turnos/lib/mongodb.js'
 import type {
   AcademicCourse,
   AcademicEvent,
@@ -77,6 +79,19 @@ export function normalizeUserBiometricProfile(user: User) {
 export const SNAPSHOT_USER_PROJECTION = { _id: 0, faceProfile: 0, faceDescriptor: 0 } as const
 
 export async function readDatabase(): Promise<DatabaseSchema> {
+  const db = await readDatabaseRaw()
+  // Sedes compartidas con Klock para las instituciones vinculadas (lib/shared-locations.ts).
+  const linked = linkedCompanies(db.companies)
+  if (linked.size) {
+    try {
+      const turnosLocs = await (await getTurnosLocationsCollection()).find({ companyId: { $in: [...linked.values()] } } as never).project({ _id: 0 }).toArray() as unknown as Location[]
+      db.locations = mergeLocations(db.locations, turnosLocs, linked)
+    } catch { /* sin acceso a las sedes de Klock: se usan las de Horarios */ }
+  }
+  return db
+}
+
+async function readDatabaseRaw(): Promise<DatabaseSchema> {
   const timing = process.env.ACADEMIA_DB_TIMING === '1'
   const t0 = timing ? Date.now() : 0
   const [
@@ -222,22 +237,67 @@ export async function deleteUser(userId: string, _companyId: string) {
 
 // ── Location ─────────────────────────────────────────────────────────────────
 
+/** Empresa de Klock vinculada a la institución (null = sedes propias de Horarios). */
+async function turnosCompanyOf(companyId: string): Promise<string | null> {
+  const c = await (await getCompaniesCollection()).findOne({ id: companyId } as never, { projection: { _id: 0, externalId: 1 } }) as { externalId?: string } | null
+  return c?.externalId || null
+}
+
 export async function createLocation(location: Omit<Location, 'id'>) {
-  const col = await getLocationsCollection()
   const doc: Location = { id: `location-${Date.now()}`, ...location }
+  const turnosCompanyId = await turnosCompanyOf(location.companyId)
+  if (turnosCompanyId) {
+    // Institución vinculada: la sede se crea en Klock (la ven los dos).
+    await (await getTurnosLocationsCollection()).insertOne({ ...doc, companyId: turnosCompanyId } as any)
+    return doc
+  }
+  const col = await getLocationsCollection()
   await col.insertOne({ ...doc } as any)
   return doc
 }
 
 export async function updateLocation(location: Location) {
+  const turnosCompanyId = await turnosCompanyOf(location.companyId)
+  if (turnosCompanyId) {
+    const turnos = await getTurnosLocationsCollection()
+    // Si aún no se había migrado, se crea en Klock con el mismo id y se quita de Horarios.
+    await turnos.updateOne({ id: location.id }, { $set: { ...location, companyId: turnosCompanyId } as any }, { upsert: true })
+    await (await getLocationsCollection()).deleteOne({ id: location.id, companyId: location.companyId } as never)
+    return location
+  }
   const col = await getLocationsCollection()
   await col.updateOne({ id: location.id }, { $set: location as any })
   return location
 }
 
-export async function deleteLocation(locationId: string, _companyId: string) {
+export async function deleteLocation(locationId: string, companyId: string) {
+  const turnosCompanyId = await turnosCompanyOf(companyId)
+  if (turnosCompanyId) await (await getTurnosLocationsCollection()).deleteOne({ id: locationId, companyId: turnosCompanyId } as never)
   const col = await getLocationsCollection()
   await col.deleteOne({ id: locationId })
+}
+
+/**
+ * Pasa a Klock las sedes que las instituciones vinculadas tenían solo en
+ * Horarios (mismo id; si Klock ya tiene ese id, se conserva la de Klock).
+ * Idempotente: se llama al arrancar y al vincular una institución.
+ */
+export async function migrateLinkedLocations(): Promise<number> {
+  const companies = await (await getCompaniesCollection()).find({ externalId: { $exists: true, $nin: [null, ''] } } as never, { projection: { _id: 0, id: 1, externalId: 1 } }).toArray() as unknown as Array<{ id: string; externalId: string }>
+  if (!companies.length) return 0
+  const acadCol = await getLocationsCollection()
+  const turnos = await getTurnosLocationsCollection()
+  let moved = 0
+  for (const c of companies) {
+    const own = await acadCol.find({ companyId: c.id } as never).project({ _id: 0 }).toArray() as unknown as Location[]
+    for (const l of own) {
+      await turnos.updateOne({ id: l.id }, { $setOnInsert: { ...l, companyId: c.externalId } as any }, { upsert: true })
+      await acadCol.deleteOne({ id: l.id, companyId: c.id } as never)
+      moved++
+    }
+  }
+  if (moved) console.log(`[academia] ${moved} sede(s) pasadas a Klock (sedes compartidas).`)
+  return moved
 }
 
 // ── UserInvitation ───────────────────────────────────────────────────────────

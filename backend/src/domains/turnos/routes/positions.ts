@@ -135,7 +135,7 @@ export function createPositionsRouter(store: PositionsStore = mongoPositionsStor
 
   router.post('/', requireRole(['admin']), async (request, response, next) => {
     try {
-      const { nombre, descripcion, permissions, permissionLevels, valorHora, accessExplicit, tracerFeatures } = request.body ?? {}
+      const { nombre, descripcion, permissions, permissionLevels, valorHora, accessExplicit, tracerFeatures, klockAccess } = request.body ?? {}
       if (!nombre) { response.status(400).json({ message: 'El nombre del cargo es requerido.' }); return }
 
       const ctx = await loadCtx(request)
@@ -174,6 +174,7 @@ export function createPositionsRouter(store: PositionsStore = mongoPositionsStor
         activa: true,
         createdAt: now,
         ...(tracerMap && Object.keys(tracerMap).length ? { tracerFeatures: tracerMap } : {}),
+        ...(klockAccess === false ? { klockAccess: false } : {}),
         ...(explicit ? { accessExplicit: true, accessUpdatedAt: now, accessUpdatedBy: ctx.userId } : {}),
       })
       await audit(ctx, positionAuditChanges(null, position))
@@ -189,7 +190,7 @@ export function createPositionsRouter(store: PositionsStore = mongoPositionsStor
       const position = await store.getPosition(ctx.companyId, String(request.params.positionId))
       if (!position) { response.status(404).json({ message: 'El cargo no existe para la compania autenticada.' }); return }
 
-      const { nombre, descripcion, permissions, permissionLevels, valorHora, accessExplicit, tracerFeatures } = request.body ?? {}
+      const { nombre, descripcion, permissions, permissionLevels, valorHora, accessExplicit, tracerFeatures, klockAccess } = request.body ?? {}
       const v = validatePositionAccess(
         { permissions, permissionLevels, accessExplicit },
         { tipo: ctx.tipo, enabledModules: ctx.enabledModules, currentExplicit: position.accessExplicit === true },
@@ -217,6 +218,8 @@ export function createPositionsRouter(store: PositionsStore = mongoPositionsStor
         valorHora: typeof valorHora === 'number' ? valorHora : position.valorHora,
       }
       if (typeof accessExplicit === 'boolean') next.accessExplicit = accessExplicit
+      // Acceso a Klock (true = sí; false = solo Horarios por fuera de Klock).
+      if (typeof klockAccess === 'boolean') next.klockAccess = klockAccess
       // Funciones de Tracer (ADR 0015): undefined = sin cambios; null o {} = quitar; sin módulo trazabilidad se limpian.
       if (tracerFeatures !== undefined) {
         const tv = validateTracerFeatures(tracerFeatures, await allowedOf(ctx.companyId))
