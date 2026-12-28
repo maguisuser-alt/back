@@ -19,6 +19,7 @@ import { callGas } from '../lib/gas.js'
 import { appendRows } from '../lib/append-rows.js'
 import { pickColumns } from '../lib/pick-columns.js'
 import { searchAllSheets } from '../lib/sheet-search-all.js'
+import { createSheetEmailHandler } from './sheet-email.js'
 import { requireUserFeature } from '../lib/feature-guard.js'
 
 export const sheetsRouter = Router()
@@ -254,6 +255,15 @@ sheetsRouter.get('/', async (req, res) => {
     res.status(500).json({ message: 'Error al listar las hojas.' })
   }
 })
+
+/** POST /api/sheets/send-email — tabla (completa o filtrada) por correo. Ver routes/sheet-email.ts. */
+sheetsRouter.post('/send-email', createSheetEmailHandler({
+  log: async (companyId, detail, meta) => {
+    try {
+      await getDb().collection('activity_log').insertOne({ companyId, action: 'correo_enviado', detail, meta, createdAt: new Date().toISOString() })
+    } catch { /* el registro de actividad no debe frenar el envío */ }
+  },
+}))
 
 /**
  * GET /api/sheets/search-all?companyId=xxx&q=texto[&limit=50]
