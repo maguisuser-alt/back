@@ -473,6 +473,9 @@ export type UserBiometricProfile = {
   pendingRpId?: string
   pendingTurnId?: string
   pendingAttendanceAction?: AttendanceAction
+  /** Reto de WebAuthn del paso de verificación al iniciar sesión. */
+  loginChallenge?: string
+  loginChallengeKind?: 'authenticate' | 'register'
 }
 
 export type AttendanceLocationCheck = {
@@ -507,6 +510,8 @@ export type TurnAttendance = {
 export type CompanySettings = {
   // ── Comunes ──────────────────────────────────────────────
   requireBiometric: boolean
+  /** Exigir rostro o huella al iniciar sesión en Klock (además del documento). */
+  requireLoginVerification?: boolean
   requirePhoto: boolean
   requireLocationValidation: boolean
   allowAutoCloseMinutes: number

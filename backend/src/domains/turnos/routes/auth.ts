@@ -1,5 +1,19 @@
 import { createHash } from 'node:crypto'
-import { Router } from 'express'
+import { Router, type Request, type Response } from 'express'
+import {
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  type AuthenticationResponseJSON,
+  type RegistrationResponseJSON,
+  type WebAuthnCredential,
+} from '@simplewebauthn/server'
+import {
+  clearFaceFails, faceLocked, isFaceDescriptor, loginMethods, loginVerificationRequired, matchFace,
+  readPendingLogin, recordFaceFail, signPendingLogin, storedFaceDescriptors,
+} from '../lib/login-verification.js'
+import { encodeUserId, originsFor, rpID, rpIdFromOrigin, rpName, toStoredCredential, toWebAuthnCredential } from '../lib/webauthn-shared.js'
 import { signToken, verifyToken } from '../lib/auth.js'
 import { KLOCK_DENIED, klockEntryDenied } from '../lib/klock-entry.js'
 import { closeSession, openSession, resolveSessionLimit, touchSession } from '../lib/user-sessions.js'
@@ -13,6 +27,8 @@ import {
   createUser,
   findUserInvitationByToken,
   readDatabase,
+  readLocalUser,
+  updateUserLocal,
   updateAcademicGroup,
   updateUserInvitation,
 } from '../lib/database.js'
@@ -129,6 +145,179 @@ authRouter.post('/register-company', async (request, response) => {
   }
 })
 
+/** Abre la sesión (con límite de dispositivos) y arma la respuesta de ingreso. */
+async function completeLogin(db: DatabaseSchema, user: User, company: Company | undefined, ua: string | undefined) {
+  const limit = resolveSessionLimit(user.maxSessions, company?.maxSessionsPerUser)
+  let sid: string | undefined
+  let sessionsClosed = 0
+  try {
+    const opened = await openSession({ userId: user.id, companyId: user.companyId, ua, limit })
+    sid = opened.sid
+    sessionsClosed = opened.closed
+  } catch (err) {
+    // Sin registro de sesión no se puede aplicar un límite: solo se deja pasar si no hay límite.
+    if (limit > 0) throw err
+  }
+  const token = signToken({ userId: user.id, companyId: user.companyId, role: user.role, ...(sid ? { sid } : {}) })
+  return {
+    token,
+    ...(sessionsClosed ? { sessionsClosed } : {}),
+    user: {
+      id: user.id,
+      companyId: user.companyId,
+      nombreCompleto: user.nombreCompleto,
+      correo: user.correo,
+      cargo: user.cargo,
+      role: user.role,
+      positionId: user.positionId,
+      allowedModules: resolveAllowedModules(db, user),
+      permissionLevels: resolvePermissionLevels(db, user),
+      // Solo cuando aplica: así los usuarios sin overrides reciben exactamente lo de siempre.
+      ...(hasOverrides(user) ? { accessOverridden: true } : {}),
+    },
+  }
+}
+
+/**
+ * Carga lo necesario para un paso de verificación: el token de paso válido y
+ * el usuario/empresa aún habilitados para entrar. Responde el error y devuelve
+ * null si algo no cuadra.
+ */
+async function loadPending(request: Request, response: Response) {
+  const pending = readPendingLogin(request.body?.pendingToken)
+  if (!pending) {
+    response.status(401).json({ code: 'VERIFY_EXPIRED', message: 'La verificación venció. Vuelve a ingresar tu documento.' })
+    return null
+  }
+  const db = await readDatabase()
+  const user = db.users.find((u) => u.id === pending.userId)
+  const company = db.companies.find((c) => c.id === user?.companyId)
+  if (!user || user.activa === false || (company && company.activa === false)) {
+    response.status(401).json({ code: 'USER_INACTIVE', message: 'Tu usuario o tu empresa están desactivados.' })
+    return null
+  }
+  const position = user.positionId ? db.positions.find((p) => p.id === user.positionId && p.companyId === user.companyId) : undefined
+  if (klockEntryDenied(user, position)) { response.status(403).json(KLOCK_DENIED); return null }
+  return { db, user, company }
+}
+
+/**
+ * POST /auth/login/verify/options { pendingToken }
+ * Opciones de WebAuthn: autenticar con la huella registrada o, si la persona no
+ * tiene rostro ni huella todavía, registrar su huella.
+ */
+authRouter.post('/login/verify/options', async (request, response) => {
+  try {
+    const ctx = await loadPending(request, response)
+    if (!ctx) return
+    const user = (await readLocalUser(ctx.user.id)) ?? ctx.user
+    const methods = loginMethods(user)
+    const rp = rpIdFromOrigin(request.headers.origin, user.biometric?.pendingRpId ?? rpID)
+    if (methods.biometric) {
+      const options = await generateAuthenticationOptions({
+        rpID: rp, timeout: 60000, userVerification: 'preferred',
+        allowCredentials: user.biometric!.credentials.map((c) => ({ id: c.id, transports: c.transports as WebAuthnCredential['transports'] })),
+      })
+      user.biometric = { ...user.biometric!, loginChallenge: options.challenge, loginChallengeKind: 'authenticate', pendingRpId: rp }
+      await updateUserLocal(user)
+      response.json({ mode: 'authenticate', options })
+      return
+    }
+    if (methods.face) {
+      response.status(400).json({ code: 'USE_FACE', message: 'Tienes registrado tu rostro: verifica con la cámara.' })
+      return
+    }
+    const options = await generateRegistrationOptions({
+      rpName, rpID: rp, userID: encodeUserId(user.id),
+      userName: user.numeroDocumento || user.correo || user.id, userDisplayName: user.nombreCompleto,
+      timeout: 60000, attestationType: 'none',
+      authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'preferred', userVerification: 'preferred' },
+    })
+    user.biometric = { credentials: [], loginChallenge: options.challenge, loginChallengeKind: 'register', pendingRpId: rp }
+    await updateUserLocal(user)
+    response.json({ mode: 'register', options })
+  } catch (error) { respondServerError(response, error, 'No fue posible preparar la verificación.') }
+})
+
+/** POST /auth/login/verify/biometric { pendingToken, responseJSON } → sesión. */
+authRouter.post('/login/verify/biometric', async (request, response) => {
+  try {
+    const ctx = await loadPending(request, response)
+    if (!ctx) return
+    const user = (await readLocalUser(ctx.user.id)) ?? ctx.user
+    const bio = user.biometric
+    const responseJSON = request.body?.responseJSON
+    if (!responseJSON || !bio?.loginChallenge) {
+      response.status(400).json({ message: 'No hay una verificación pendiente. Vuelve a intentarlo.' })
+      return
+    }
+    const rp = bio.pendingRpId ?? rpID
+    try {
+      if (bio.loginChallengeKind === 'register') {
+        if (loginMethods(user).face || bio.credentials.length) { response.status(400).json({ message: 'Ya tienes un método registrado.' }); return }
+        const v = await verifyRegistrationResponse({ response: responseJSON as RegistrationResponseJSON, expectedChallenge: bio.loginChallenge, expectedOrigin: originsFor(responseJSON), expectedRPID: rp, requireUserVerification: false })
+        if (!v.verified || !v.registrationInfo) throw new Error('credencial no verificada')
+        user.biometric = { credentials: [toStoredCredential(v.registrationInfo.credential)], pendingRpId: rp }
+      } else {
+        const cred = bio.credentials.find((c) => c.id === (responseJSON as { id?: string }).id)
+        if (!cred) { response.status(400).json({ message: 'Esa huella no está registrada para tu usuario.' }); return }
+        const v = await verifyAuthenticationResponse({ response: responseJSON as AuthenticationResponseJSON, expectedChallenge: bio.loginChallenge, expectedOrigin: originsFor(responseJSON), expectedRPID: rp, credential: toWebAuthnCredential(cred), requireUserVerification: false })
+        if (!v.verified) throw new Error('huella no verificada')
+        cred.counter = v.authenticationInfo.newCounter
+        user.biometric = { ...bio, loginChallenge: undefined, loginChallengeKind: undefined }
+      }
+    } catch (err) {
+      user.biometric = { ...bio, loginChallenge: undefined, loginChallengeKind: undefined }
+      await updateUserLocal(user)
+      response.status(401).json({ code: 'VERIFY_FAILED', message: `No se pudo verificar tu huella: ${err instanceof Error ? err.message : 'error'}` })
+      return
+    }
+    await updateUserLocal(user)
+    response.json(await completeLogin(ctx.db, ctx.user, ctx.company, request.headers['user-agent']))
+  } catch (error) { respondServerError(response, error, 'No fue posible verificar tu huella.') }
+})
+
+/**
+ * POST /auth/login/verify/face { pendingToken, faceDescriptor, imageBase64? } → sesión.
+ * Compara con los rostros registrados; si no tiene ninguno (ni huella), lo registra.
+ */
+authRouter.post('/login/verify/face', async (request, response) => {
+  try {
+    const ctx = await loadPending(request, response)
+    if (!ctx) return
+    const descriptor = request.body?.faceDescriptor
+    if (!isFaceDescriptor(descriptor)) { response.status(400).json({ message: 'No se detectó un rostro válido. Vuelve a intentarlo con mejor luz.' }); return }
+    const user = (await readLocalUser(ctx.user.id)) ?? ctx.user
+    const locked = faceLocked(user.id)
+    if (locked) { response.status(429).json({ code: 'FACE_LOCKED', message: `Demasiados intentos. Intenta de nuevo en ${Math.ceil(locked / 60000)} min o usa tu huella.` }); return }
+    const methods = loginMethods(user)
+    if (!methods.face) {
+      if (methods.biometric) { response.status(400).json({ code: 'USE_BIOMETRIC', message: 'Tienes registrada tu huella: verifica con ella.' }); return }
+      // Primer ingreso: se registra el rostro.
+      const now = new Date().toISOString()
+      user.faceDescriptor = descriptor
+      user.faceRegisteredAt = now
+      user.allowFaceReRegister = false
+      user.faceProfile = { faceDescriptors: [{ descriptor, registeredAt: now, angulo: 'frente' }], registeredAt: now, verificationCount: 0, failedAttempts: 0, estado: 'activo', requiereReRegistro: false }
+      await updateUserLocal(user)
+      response.json({ ...(await completeLogin(ctx.db, ctx.user, ctx.company, request.headers['user-agent'])), faceEnrolled: true })
+      return
+    }
+    const result = matchFace(storedFaceDescriptors(user), descriptor)
+    if (!result.matched) {
+      recordFaceFail(user.id)
+      response.status(401).json({ code: 'FACE_MISMATCH', message: 'El rostro no coincide con el registrado. Vuelve a intentarlo.' })
+      return
+    }
+    clearFaceFails(user.id)
+    if (user.faceProfile) {
+      user.faceProfile = { ...user.faceProfile, lastVerifiedAt: new Date().toISOString(), verificationCount: (user.faceProfile.verificationCount ?? 0) + 1 }
+      await updateUserLocal(user)
+    }
+    response.json(await completeLogin(ctx.db, ctx.user, ctx.company, request.headers['user-agent']))
+  } catch (error) { respondServerError(response, error, 'No fue posible verificar tu rostro.') }
+})
+
 authRouter.post('/login', async (request, response) => {
   try {
     const { numeroDocumento } = request.body ?? {}
@@ -166,43 +355,21 @@ authRouter.post('/login', async (request, response) => {
       return
     }
 
-    // Sesión por dispositivo: con límite, cierra las más antiguas que sobren.
-    const limit = resolveSessionLimit(user.maxSessions, company?.maxSessionsPerUser)
-    let sid: string | undefined
-    let sessionsClosed = 0
-    try {
-      const opened = await openSession({ userId: user.id, companyId: user.companyId, ua: request.headers['user-agent'], limit })
-      sid = opened.sid
-      sessionsClosed = opened.closed
-    } catch (err) {
-      // Sin registro de sesión no se puede aplicar un límite: solo se deja pasar si no hay límite.
-      if (limit > 0) throw err
+    // Rostro o huella exigidos por la empresa: la sesión se abre después de verificar.
+    if (loginVerificationRequired(user, company)) {
+      const methods = loginMethods(user)
+      response.json({
+        verificationRequired: true,
+        pendingToken: signPendingLogin({ userId: user.id, companyId: user.companyId }),
+        methods,
+        // Sin rostro ni huella registrados: los registra en este paso (primer ingreso).
+        enroll: !methods.face && !methods.biometric,
+        user: { nombreCompleto: user.nombreCompleto },
+      })
+      return
     }
 
-    const token = signToken({
-      userId: user.id,
-      companyId: user.companyId,
-      role: user.role,
-      ...(sid ? { sid } : {}),
-    })
-
-    response.json({
-      token,
-      ...(sessionsClosed ? { sessionsClosed } : {}),
-      user: {
-        id: user.id,
-        companyId: user.companyId,
-        nombreCompleto: user.nombreCompleto,
-        correo: user.correo,
-        cargo: user.cargo,
-        role: user.role,
-        positionId: user.positionId,
-        allowedModules: resolveAllowedModules(db, user),
-        permissionLevels: resolvePermissionLevels(db, user),
-        // Solo cuando aplica: así los usuarios sin overrides reciben exactamente lo de siempre.
-        ...(hasOverrides(user) ? { accessOverridden: true } : {}),
-      },
-    })
+    response.json(await completeLogin(db, user, company, request.headers['user-agent']))
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Error desconocido'
     console.error('[login] Error:', message)
