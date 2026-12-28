@@ -26,6 +26,7 @@ export type SettingSpec = {
 export const SETTINGS_SPEC = {
   requireBiometric: { label: 'Exigir biometría', kind: 'boolean', nullable: false, module: 'biometria-facial' },
   habilitarLivenessDetection: { label: 'Prueba de vida', kind: 'boolean', nullable: true, module: 'biometria-facial' },
+  requireLoginVerification: { label: 'Exigir rostro o huella para ingresar', kind: 'boolean', nullable: true },
   requirePhoto: { label: 'Exigir foto', kind: 'boolean', nullable: false },
   requireLocationValidation: { label: 'Validar ubicación', kind: 'boolean', nullable: false, module: 'geolocalizacion' },
   allowAutoCloseMinutes: { label: 'Cierre automático (minutos)', kind: 'int', min: 0, max: 1440, nullable: false },

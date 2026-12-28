@@ -175,7 +175,7 @@ test('la tabla cubre exactamente las claves del plan §5.1 y nadie escribe clave
     'duracionBloque', 'habilitarLivenessDetection', 'habilitarQrDinamico', 'jornadaOrdinaria', 'maxInasistenciaPorcentaje',
     'maxTardanzaSinFaltaMin', 'nocturnoFinHora', 'nocturnoInicioHora', 'permitirPermutaTurnos', 'permitirTeletrabajo',
     'recargoDominical', 'recargoFestivo', 'recargoNocturno', 'recordatorioMinutosAntes', 'requireBiometric',
-    'requireLocationValidation', 'requirePhoto', 'requiereConfirmacionDocente', 'requiereExcusaFormal', 'timezone',
+    'requireLocationValidation', 'requireLoginVerification', 'requirePhoto', 'requiereConfirmacionDocente', 'requiereExcusaFormal', 'timezone',
     'toleranciaIngresoMin',
   ].sort())
 })

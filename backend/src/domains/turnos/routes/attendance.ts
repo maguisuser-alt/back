@@ -16,6 +16,7 @@ import { hasTurnEnded, isLateExitOpen } from '../lib/attendance-window.js'
 import { registerTurnHours } from '../jobs/autoCloseShifts.js'
 import { getCompaniesCollection, getLocationsCollection, getTurnsCollection } from '../lib/mongodb.js'
 import { requireAuth } from '../middleware/auth.js'
+import { encodeUserId, expectedOrigins, rpID, rpName, toStoredCredential, toWebAuthnCredential } from '../lib/webauthn-shared.js'
 import type {
   AttendanceAction,
   AttendanceLocationCheck,
@@ -29,13 +30,6 @@ import type {
 } from '../types.js'
 
 const attendanceRouter = Router()
-
-const rpName = process.env.WEBAUTHN_RP_NAME ?? 'Ommex Turnos'
-const rpID = process.env.WEBAUTHN_RP_ID ?? 'localhost'
-const expectedOrigins = (process.env.WEBAUTHN_EXPECTED_ORIGINS ??
-  'http://localhost:5173,http://localhost:4173,http://localhost:3000').split(',').map((item) =>
-  item.trim(),
-)
 
 function resolveCurrentUser(dbUsers: User[], userId: string) {
   return dbUsers.find((item) => item.id === userId) ?? null
@@ -55,28 +49,8 @@ function isSupervisorUser(user: User): boolean {
     || (user.role !== 'admin' && Boolean(user.cargo?.toLowerCase().includes('supervisor')))
 }
 
-function toStoredCredential(credential: WebAuthnCredential): StoredWebAuthnCredential {
-  return {
-    id: credential.id,
-    publicKey: Array.from(credential.publicKey),
-    counter: credential.counter,
-    transports: credential.transports,
-    createdAt: new Date().toISOString(),
-  }
-}
 
-function toWebAuthnCredential(credential: StoredWebAuthnCredential): WebAuthnCredential {
-  return {
-    id: credential.id,
-    publicKey: new Uint8Array(credential.publicKey),
-    counter: credential.counter,
-    transports: credential.transports as WebAuthnCredential['transports'],
-  }
-}
 
-function encodeUserId(userId: string) {
-  return new TextEncoder().encode(userId)
-}
 
 function degreesToRadians(value: number) {
   return (value * Math.PI) / 180
