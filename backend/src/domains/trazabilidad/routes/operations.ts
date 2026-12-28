@@ -1,3 +1,4 @@
+import { buildJourney } from '../lib/product-journey.js'
 import { Router, type Request } from 'express'
 import { effectiveForSession, sessionPositionFeatures } from '../lib/user-features.js'
 import { buildFeatureView } from '../lib/tracer-features-admin.js'
@@ -9,7 +10,7 @@ import { uploadToDrive, deletePhotoStorage } from '../lib/drive-upload.js'
 import { refreshPhotoUrls } from '../lib/storage.js'
 import { sendOperationEmail, sendOperationEmailInBackground } from '../lib/email.js'
 import { httpStatusForSend } from '../../../core/email/errors.js'
-import { getStepsForType, LINEA_BLANCA_STEPS, OPTIONAL_STEPS, normalizeClientTimestamp, type CompanyLocation, type LineaBlancaProduct, type LocationRef, type OperationType, type PhotoRecord } from '../types.js'
+import { getStepsForType, LINEA_BLANCA_STEPS, OPTIONAL_STEPS, normalizeClientTimestamp, type CompanyLocation, type LineaBlancaProduct, type LocationRef, type OperationLog, type OperationType, type PhotoRecord } from '../types.js'
 import { existingClientKeys, isDuplicateKey } from '../lib/photo-dedupe.js'
 import { referencedPhotoIdsExcept, isPhotoShared, isPrefixReferenced } from '../lib/photo-refs.js'
 import { readAllowed } from '../lib/features.js'
@@ -817,6 +818,34 @@ operationsRouter.get('/products/:productCode/movements', async (req, res) => {
     res.json({ movements })
   } catch (err) {
     console.error('[operations] Error al leer movimientos:', err)
+    res.status(500).json({ message: 'Error al leer el recorrido del producto.' })
+  }
+})
+
+/**
+ * GET /api/operations/products/:productCode/journey?companyId=xxx
+ * Recorrido completo del producto: cada registro existente por el que pasó
+ * (tipo, lugar o vehículo, responsable, estado y fotos), del más antiguo al más
+ * reciente. Un registro borrado deja de aparecer.
+ */
+operationsRouter.get('/products/:productCode/journey', async (req, res) => {
+  const code = String(req.params.productCode ?? '').trim()
+  const { companyId } = req.query as Record<string, string>
+  if (!companyId) { res.status(400).json({ message: 'companyId es requerido.' }); return }
+  if (!code) { res.status(400).json({ message: 'productCode es requerido.' }); return }
+  try {
+    const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const rx = { $regex: `^${escaped}($| · )`, $options: 'i' }
+    const ops = await getOperationsCollection()
+      .find({ companyId, $or: [{ 'lineaBlanca.productCode': rx }, { 'lineaBlanca.orderCode': { $regex: `^${escaped}$`, $options: 'i' } }] }, { projection: { _id: 0 } })
+      .sort({ createdAt: 1 }).limit(500).toArray() as unknown as OperationLog[]
+    const existing = ops.map((o) => o.trackingCode)
+    const movements = existing.length
+      ? await getMovementsCollection().find({ companyId, trackingCode: { $in: existing } }, { projection: { _id: 0 } }).toArray()
+      : []
+    res.json({ productCode: code, steps: buildJourney(ops, movements as never, code) })
+  } catch (err) {
+    console.error('[operations] Error al leer el recorrido:', err)
     res.status(500).json({ message: 'Error al leer el recorrido del producto.' })
   }
 })
