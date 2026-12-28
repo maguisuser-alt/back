@@ -18,6 +18,7 @@ import { parseDocument } from '../lib/document-parser.js'
 import { callGas } from '../lib/gas.js'
 import { appendRows } from '../lib/append-rows.js'
 import { pickColumns } from '../lib/pick-columns.js'
+import { searchAllSheets } from '../lib/sheet-search-all.js'
 import { requireUserFeature } from '../lib/feature-guard.js'
 
 export const sheetsRouter = Router()
@@ -251,6 +252,32 @@ sheetsRouter.get('/', async (req, res) => {
   } catch (err) {
     console.error('[sheets] Error al listar:', err)
     res.status(500).json({ message: 'Error al listar las hojas.' })
+  }
+})
+
+/**
+ * GET /api/sheets/search-all?companyId=xxx&q=texto[&limit=50]
+ * Busca el dato en TODAS las tablas de la empresa y dice dónde está (tabla,
+ * fila y columna). Va antes de GET '/:id' para que no lo capture.
+ */
+sheetsRouter.get('/search-all', async (req, res) => {
+  const { companyId, q, limit, primaryId } = req.query as Record<string, string>
+  if (!companyId) { res.status(400).json({ message: 'companyId es requerido.' }); return }
+  if (!(q ?? '').trim()) { res.status(400).json({ message: 'q es requerido.' }); return }
+  try {
+    const docs = await getDb().collection(COLLECTION)
+      .find({ companyId }, { projection: { _id: 0, id: 1, sheetName: 1, columns: 1, rows: 1 } })
+      .toArray()
+    const sheets = docs.map((d) => ({
+      id: String(d.id), sheetName: String(d.sheetName ?? 'Tabla'),
+      columns: (d.columns as string[]) ?? [], rows: (d.rows as string[][]) ?? [],
+      primary: Boolean(primaryId) && d.id === primaryId,
+    }))
+    const out = searchAllSheets(sheets, q, { limit: Number(limit) || 50 })
+    res.json({ ...out, searchedSheets: sheets.length })
+  } catch (err) {
+    console.error('[sheets] Error en search-all:', err)
+    res.status(500).json({ message: 'Error al buscar en las tablas.' })
   }
 })
 
