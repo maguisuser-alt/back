@@ -24,6 +24,7 @@ export type EmailCategory =
   | 'system.test'
   | 'tracer.operation-report'
   | 'tracer.operation-auto'
+  | 'tracer.table-export'
   | 'turnos.password-reset'
   | 'turnos.welcome'
   | 'turnos.turn-request'
